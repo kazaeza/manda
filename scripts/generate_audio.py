@@ -34,6 +34,28 @@ def _fft_bandpass(x: np.ndarray, low_hz: float, high_hz: float, sr: int = SAMPLE
     return np.fft.irfft(spec * mask, n=n)
 
 
+def _fft_lowpass(x: np.ndarray, cutoff_hz: float, rolloff_hz: float = 1600.0, sr: int = SAMPLE_RATE) -> np.ndarray:
+    """Zero-phase FFT low-pass filter with smooth cosine roll-off for speaker warmth."""
+    n = len(x)
+    freqs = np.fft.rfftfreq(n, 1.0 / sr)
+    spec = np.fft.rfft(x)
+
+    t = np.clip((freqs - cutoff_hz) / max(1.0, rolloff_hz), 0.0, 1.0)
+    mask = 0.5 * (1.0 + np.cos(np.pi * t))
+    return np.fft.irfft(spec * mask, n=n)
+
+
+def _pink_weighted_noise(rng: np.random.Generator, n: int, slope: float = 0.72, sr: int = SAMPLE_RATE) -> np.ndarray:
+    """Generate warm organic pink/brown-weighted noise via smooth spectral tilt."""
+    freqs = np.fft.rfftfreq(n, 1.0 / sr)
+    spec = np.fft.rfft(rng.standard_normal(n))
+    tilt = 1.0 / np.power(np.maximum(freqs, 60.0), slope)
+    tilt[0] = 0.0
+    out = np.fft.irfft(spec * tilt, n=n)
+    std = float(np.std(out))
+    return out / std if std > 1e-9 else out
+
+
 def _apply_fades(x: np.ndarray, fade_in_s: float = 0.004, fade_out_s: float = 0.012, sr: int = SAMPLE_RATE) -> np.ndarray:
     """Apply smooth raised-cosine fades at both ends to guarantee zero-crossing and no clicks."""
     out = x.copy()
@@ -66,23 +88,24 @@ def _save_wav(filename: str, samples: np.ndarray, peak: float = 0.88, sr: int = 
 
 
 def gen_squish_soft(rng: np.random.Generator) -> np.ndarray:
-    """0.15s: warm muffled low-mid squeeze thump + gentle membrane creak."""
-    dur = 0.15
+    """0.16s: warm, plush, soft low-mid citrus squeeze."""
+    dur = 0.16
     n = int(round(dur * SAMPLE_RATE))
     t = np.linspace(0.0, dur, n, endpoint=False)
 
-    # Warm low-mid thump sweeping 150 -> 62 Hz
-    f_sweep = 62.0 + 88.0 * np.exp(-t / 0.045)
+    # Warm low-mid thump sweeping 142 -> 58 Hz
+    f_sweep = 58.0 + 84.0 * np.exp(-t / 0.048)
     phase = 2.0 * np.pi * np.cumsum(f_sweep) / SAMPLE_RATE
-    thump = np.sin(phase) * np.exp(-t / 0.055)
+    thump = np.sin(phase) * np.exp(-t / 0.058)
 
-    # Gentle membrane creak (bandpassed noise + subtle wobble)
-    noise = rng.standard_normal(n)
-    creak = _fft_bandpass(noise, 240.0, 620.0)
-    creak *= (0.6 + 0.4 * np.sin(2.0 * np.pi * 28.0 * t)) * np.exp(-t / 0.07)
+    # Gentle membrane creak (bandpassed organic noise + subtle wobble)
+    noise = _pink_weighted_noise(rng, n, slope=0.65)
+    creak = _fft_bandpass(noise, 220.0, 580.0)
+    creak *= (0.65 + 0.35 * np.sin(2.0 * np.pi * 24.0 * t)) * np.exp(-t / 0.072)
 
-    mix = 0.78 * thump + 0.35 * creak
-    return _apply_fades(_soft_clip(mix, 1.3), fade_in_s=0.008, fade_out_s=0.020)
+    mix = 0.78 * thump + 0.32 * creak
+    mix = _fft_lowpass(mix, 3600.0, rolloff_hz=1400.0)
+    return _apply_fades(_soft_clip(mix, 1.25), fade_in_s=0.009, fade_out_s=0.024)
 
 
 def gen_stem_snap(rng: np.random.Generator) -> np.ndarray:
@@ -111,77 +134,101 @@ def gen_stem_snap(rng: np.random.Generator) -> np.ndarray:
     return _apply_fades(_soft_clip(mix, 1.4), fade_in_s=0.002, fade_out_s=0.025)
 
 
+def _norm_rms(x: np.ndarray) -> np.ndarray:
+    rms = float(np.sqrt(np.mean(x * x)))
+    return x / rms if rms > 1e-9 else x
+
+
 def gen_peel_rip_loop(rng: np.random.Generator) -> np.ndarray:
-    """0.80s: seamless loopable cross-faded wet citrus zest tearing & fibrous crackle."""
-    dur = 0.80
-    xfade_s = 0.10
+    """0.95s: seamless equal-power cross-faded velvety damp citrus-rind tear loop (ZERO sine clicks)."""
+    dur = 0.95
+    xfade_s = 0.14
     n_out = int(round(dur * SAMPLE_RATE))
     n_xfade = int(round(xfade_s * SAMPLE_RATE))
     n_total = n_out + n_xfade
-    t = np.linspace(0.0, (n_total) / SAMPLE_RATE, n_total, endpoint=False)
+    t = np.linspace(0.0, n_total / SAMPLE_RATE, n_total, endpoint=False)
 
-    # Wet fibrous tearing bed
-    raw = rng.standard_normal(n_total)
-    bed_mid = _fft_bandpass(raw, 900.0, 3200.0)
-    bed_hi = _fft_bandpass(rng.standard_normal(n_total), 3400.0, 7800.0)
+    # Rich warm fibrous body (pink/brown-weighted noise bandpassed 320-2100 Hz)
+    bed_body = _norm_rms(_fft_bandpass(_pink_weighted_noise(rng, n_total, slope=0.80), 320.0, 2100.0))
 
-    # Organic slow modulation
-    mod = 0.65 + 0.25 * np.sin(2.0 * np.pi * 3.75 * t) + 0.15 * np.sin(2.0 * np.pi * 6.25 * t + 1.1)
-    sig = (0.60 * bed_mid + 0.32 * bed_hi) * mod
+    # Gentle airy zest rustle (2200-4400 Hz) at -14 dB relative to warm body
+    bed_zest = _norm_rms(_fft_bandpass(_pink_weighted_noise(rng, n_total, slope=0.45), 2200.0, 4400.0))
+    zest_scale = 10.0 ** (-14.0 / 20.0)  # ~0.1995
 
-    # Micro-crackle / fiber-pop impulses
-    num_pops = 34
-    pop_positions = np.linspace(0.02, dur + xfade_s - 0.02, num_pops) + rng.uniform(-0.01, 0.01, num_pops)
-    for pos in pop_positions:
+    # Slow organic amplitude ripple (2-3 Hz)
+    mod = 0.72 + 0.16 * np.sin(2.0 * np.pi * 2.15 * t) + 0.11 * np.sin(2.0 * np.pi * 2.85 * t + 1.1)
+    sig = (bed_body + zest_scale * bed_zest) * mod
+
+    # Only 5-6 soft, muted damp membrane fiber pulls (12-18ms soft-attack 480-1400 Hz noise swells, NO sine waves)
+    pull_positions = np.array([0.16, 0.31, 0.45, 0.60, 0.75, 0.88]) + rng.uniform(-0.012, 0.012, 6)
+    for pos in pull_positions:
         idx = int(pos * SAMPLE_RATE)
-        pop_len = int(0.018 * SAMPLE_RATE)
-        if 0 <= idx and idx + pop_len < n_total:
-            pt = np.linspace(0.0, 0.018, pop_len, endpoint=False)
-            f0 = rng.uniform(1400.0, 3800.0)
-            amp = rng.uniform(0.18, 0.45)
-            pop = np.sin(2.0 * np.pi * f0 * pt) * np.exp(-pt / rng.uniform(0.0025, 0.0055))
-            pop += 0.5 * _fft_bandpass(rng.standard_normal(pop_len), 1600.0, 5500.0) * np.exp(-pt / 0.003)
-            sig[idx:idx + pop_len] += amp * _apply_fades(pop, 0.001, 0.004)
+        pull_dur = rng.uniform(0.012, 0.018)
+        pull_len = int(round(pull_dur * SAMPLE_RATE))
+        if 0 <= idx and idx + pull_len < n_total and pull_len > 16:
+            u = np.linspace(0.0, 1.0, pull_len, endpoint=False)
+            # Soft-attack asymmetric swell with zero sharp transient
+            env = np.power(np.sin(np.pi * np.power(u, 0.72)), 1.6)
+            pad_noise = _pink_weighted_noise(rng, pull_len * 3, slope=0.65)
+            filtered = _norm_rms(_fft_bandpass(pad_noise, 480.0, 1400.0))[pull_len : pull_len * 2]
+            amp = rng.uniform(0.32, 0.46)
+            sig[idx : idx + pull_len] += amp * filtered * env
 
     # Equal-power crossfade tail into head for seamless loop
     out = sig[:n_out].copy()
     theta = np.linspace(0.0, np.pi * 0.5, n_xfade)
     fade_in = np.sin(theta)
     fade_out = np.cos(theta)
-    out[:n_xfade] = out[:n_xfade] * fade_in + sig[n_out:n_out + n_xfade] * fade_out
-    return _soft_clip(out, 1.2)
+    out[:n_xfade] = out[:n_xfade] * fade_in + sig[n_out : n_out + n_xfade] * fade_out
+
+    # Plush speaker warmth: soft saturation + gentle low-pass warmth rolloff above 4600 Hz
+    out = _soft_clip(out, 1.08)
+    return _fft_lowpass(out, cutoff_hz=4600.0, rolloff_hz=1600.0)
 
 
 def gen_peel_break(rng: np.random.Generator) -> np.ndarray:
-    """0.18s: abrupt damp fibrous tear pop."""
-    dur = 0.18
+    """0.20s: warm, crisp, satisfying damp rind tear-off (low-mid fibrous pull + soft spongy release)."""
+    dur = 0.20
     n = int(round(dur * SAMPLE_RATE))
     t = np.linspace(0.0, dur, n, endpoint=False)
 
-    f_sweep = 110.0 + 290.0 * np.exp(-t / 0.018)
-    phase = 2.0 * np.pi * np.cumsum(f_sweep) / SAMPLE_RATE
-    pop = np.sin(phase) * np.exp(-t / 0.028)
+    # Short low-mid fibrous pull (300-1600 Hz) with soft attack (no buzzer sweep)
+    pull_attack = 0.5 * (1.0 - np.cos(np.pi * np.clip(t / 0.008, 0.0, 1.0)))
+    pull_env = pull_attack * np.exp(-np.maximum(0.0, t - 0.008) / 0.036)
+    fibrous_pull = _norm_rms(_fft_bandpass(_pink_weighted_noise(rng, n, slope=0.72), 300.0, 1600.0)) * pull_env
 
-    tear = _fft_bandpass(rng.standard_normal(n), 850.0, 3100.0) * np.exp(-t / 0.042)
-    mix = 0.72 * pop + 0.65 * tear
-    return _apply_fades(_soft_clip(mix, 1.35), fade_in_s=0.002, fade_out_s=0.022)
+    # Soft spongy rind release body (damped low-mid cushion + gentle air release)
+    sponge_noise = _norm_rms(_fft_bandpass(_pink_weighted_noise(rng, n, slope=0.88), 120.0, 420.0))
+    sponge_env = pull_attack * np.exp(-np.maximum(0.0, t - 0.006) / 0.032)
+
+    f_cushion = 56.0 + 38.0 * np.exp(-t / 0.024)
+    cushion_phase = 2.0 * np.pi * np.cumsum(f_cushion) / SAMPLE_RATE
+    cushion = np.sin(cushion_phase) * pull_attack * np.exp(-np.maximum(0.0, t - 0.006) / 0.026)
+
+    release_air = _norm_rms(_fft_bandpass(_pink_weighted_noise(rng, n, slope=0.45), 1600.0, 3400.0))
+    release_env = np.where(t >= 0.008, np.exp(-np.maximum(0.0, t - 0.012) / 0.044), 0.0)
+
+    mix = 0.72 * fibrous_pull + 0.42 * sponge_noise * sponge_env + 0.26 * cushion + 0.20 * release_air * release_env
+    mix = _fft_lowpass(_soft_clip(mix, 1.15), cutoff_hz=4600.0, rolloff_hz=1800.0)
+    return _apply_fades(mix, fade_in_s=0.005, fade_out_s=0.028)
 
 
 def gen_oil_spray(rng: np.random.Generator) -> np.ndarray:
-    """0.25s: crisp pressurized mist 'pssshh' burst, fast attack, airy decay."""
-    dur = 0.25
+    """0.24s: crisp, realistic airy citrus mist burst (1800-7200 Hz, gentle 10ms attack, velvety tail)."""
+    dur = 0.24
     n = int(round(dur * SAMPLE_RATE))
     t = np.linspace(0.0, dur, n, endpoint=False)
 
-    # Fast 5ms attack, brief pressurized plateau, airy decay
-    attack = np.clip(t / 0.005, 0.0, 1.0)
-    decay = np.exp(-np.maximum(0.0, t - 0.018) / 0.068)
+    # Gentle 10ms raised-cosine attack, brief mist bloom, velvety tail
+    attack = 0.5 * (1.0 - np.cos(np.pi * np.clip(t / 0.010, 0.0, 1.0)))
+    decay = np.exp(-np.maximum(0.0, t - 0.015) / 0.062)
     env = attack * decay
 
-    mist_hi = _fft_bandpass(rng.standard_normal(n), 2800.0, 9600.0)
-    mist_mid = _fft_bandpass(rng.standard_normal(n), 1200.0, 2900.0) * np.exp(-t / 0.035)
-    mix = (0.85 * mist_hi + 0.35 * mist_mid) * env
-    return _apply_fades(_soft_clip(mix, 1.15), fade_in_s=0.003, fade_out_s=0.030)
+    mist_airy = _norm_rms(_fft_bandpass(_pink_weighted_noise(rng, n, slope=0.35), 1800.0, 7200.0))
+    mist_warm = _norm_rms(_fft_bandpass(_pink_weighted_noise(rng, n, slope=0.55), 1100.0, 2400.0)) * np.exp(-t / 0.036)
+    mix = (0.86 * mist_airy + 0.24 * mist_warm) * env
+    mix = _fft_lowpass(_soft_clip(mix, 1.10), cutoff_hz=7200.0, rolloff_hz=1800.0)
+    return _apply_fades(mix, fade_in_s=0.004, fade_out_s=0.034)
 
 
 def gen_pluck(variant: int, rng: np.random.Generator) -> np.ndarray:

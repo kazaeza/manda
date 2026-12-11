@@ -1,4 +1,4 @@
-import React, { useEffect, useState } from 'react';
+import React, { useCallback, useEffect, useRef, useState } from 'react';
 import { soundEngine } from '../audio/soundEngine';
 import * as maxBridge from '../bridge/maxBridge';
 import { ASSET_URLS } from '../engine/sceneLayout';
@@ -30,16 +30,41 @@ export const PhaseReveal: React.FC<PhaseRevealProps> = ({
   onClaimTicket,
 }) => {
   const [bloomed, setBloomed] = useState(false);
+  const [claiming, setClaiming] = useState(false);
   const [brokenAssets, setBrokenAssets] = useState<Record<string, boolean>>({});
+  const claimingRef = useRef(false);
+  const claimTimerRef = useRef<number | null>(null);
 
   useEffect(() => {
     soundEngine.playRevealBloom();
     maxBridge.hapticNotification('success');
-    const raf = window.requestAnimationFrame(() => {
+    // Frame 0 shows intact mandarin_gloss_100.webp at center; 40ms later cross-fade & flower-split!
+    const splitTimer = window.setTimeout(() => {
       setBloomed(true);
-    });
-    return () => window.cancelAnimationFrame(raf);
+    }, 40);
+
+    return () => {
+      window.clearTimeout(splitTimer);
+      if (claimTimerRef.current !== null) {
+        window.clearTimeout(claimTimerRef.current);
+        claimTimerRef.current = null;
+      }
+    };
   }, []);
+
+  const handleClaim = useCallback(() => {
+    if (claimingRef.current) return;
+    claimingRef.current = true;
+    setClaiming(true);
+
+    maxBridge.hapticImpact('medium');
+    soundEngine.playTicketChime();
+
+    claimTimerRef.current = window.setTimeout(() => {
+      claimTimerRef.current = null;
+      onClaimTicket();
+    }, 360);
+  }, [onClaimTicket]);
 
   const markBroken = (key: string) => {
     setBrokenAssets((prev) => (prev[key] ? prev : { ...prev, [key]: true }));
@@ -70,6 +95,8 @@ export const PhaseReveal: React.FC<PhaseRevealProps> = ({
           justifyContent: 'center',
           gap: 8,
           flexWrap: 'wrap',
+          opacity: claiming ? 0 : 1,
+          transition: 'opacity 240ms ease',
         }}
       >
         {result.idealSpiral && (
@@ -104,7 +131,7 @@ export const PhaseReveal: React.FC<PhaseRevealProps> = ({
         )}
       </div>
 
-      {/* Hero Stage: Radial Bloom of 10 Slices + Peel Curls + Stem + Golden Slice */}
+      {/* Hero Stage: Intact Gloss Fruit Split -> Radial Bloom of 10 Photorealistic Slices */}
       <div
         style={{
           position: 'relative',
@@ -141,58 +168,47 @@ export const PhaseReveal: React.FC<PhaseRevealProps> = ({
               top: '44%',
               width: 240,
               height: 240,
-              transform: bloomed
-                ? 'translate(-50%, -50%) scale(1)'
-                : 'translate(-50%, -50%) scale(0.7)',
+              transform: claiming
+                ? 'translate(-50%, -50%) scale(1.18)'
+                : bloomed
+                  ? 'translate(-50%, -50%) scale(1)'
+                  : 'translate(-50%, -50%) scale(0.7)',
               borderRadius: '50%',
               background:
                 'radial-gradient(circle, rgba(255, 196, 61, 0.34) 0%, rgba(255, 145, 0, 0.12) 48%, rgba(255, 145, 0, 0) 74%)',
-              opacity: bloomed ? 1 : 0,
-              transition: 'transform 550ms var(--ease-spring), opacity 450ms ease',
+              opacity: claiming ? 0 : bloomed ? 1 : 0,
+              transition: 'transform 450ms var(--ease-spring), opacity 320ms ease',
               pointerEvents: 'none',
             }}
           />
         )}
 
-        {/* Back-cup peel cradle */}
-        <svg
-          width="210"
-          height="110"
-          viewBox="0 0 210 110"
-          aria-hidden="true"
-          style={{
-            position: 'absolute',
-            left: '50%',
-            top: '56%',
-            transform: bloomed
-              ? 'translate(-50%, -50%) scale(1)'
-              : 'translate(-50%, -50%) scale(0.88)',
-            opacity: bloomed ? 0.92 : 0,
-            transition: 'transform 450ms var(--ease-spring), opacity 420ms ease',
-            pointerEvents: 'none',
-          }}
-        >
-          <path
-            d="M16 42C24 84 62 102 105 102C148 102 186 84 194 42C176 62 146 72 105 72C64 72 34 62 16 42Z"
-            fill="url(#revealPeelOuter)"
-            stroke="#DF5A00"
-            strokeWidth="1.2"
+        {/* Frame 0 intact glossy mandarin from Phase 2 that splits open into the 10 slices */}
+        {!brokenAssets[ASSET_URLS.gloss100] && (
+          <img
+            src={ASSET_URLS.gloss100}
+            alt=""
+            draggable={false}
+            onError={() => markBroken(ASSET_URLS.gloss100)}
+            style={{
+              position: 'absolute',
+              left: '50%',
+              top: '50%',
+              width: 214,
+              height: 214,
+              objectFit: 'contain',
+              transform: bloomed
+                ? 'translate(-50%, -50%) scale(1.08)'
+                : 'translate(-50%, -50%) scale(1)',
+              opacity: bloomed ? 0 : 1,
+              transition: 'opacity 260ms ease-out, transform 260ms ease-out',
+              pointerEvents: 'none',
+              zIndex: 18,
+            }}
           />
-          <path
-            d="M22 44C40 60 68 68 105 68C142 68 170 60 188 44C170 55 140 62 105 62C70 62 40 55 22 44Z"
-            fill="#F5EFE4"
-            opacity="0.9"
-          />
-          <defs>
-            <linearGradient id="revealPeelOuter" x1="16" y1="42" x2="194" y2="102" gradientUnits="userSpaceOnUse">
-              <stop stopColor="#FF8B2E" />
-              <stop offset="0.55" stopColor="#FF6B00" />
-              <stop offset="1" stopColor="#DC4E00" />
-            </linearGradient>
-          </defs>
-        </svg>
+        )}
 
-        {/* Radial bloom of 10 mandarin slices (36° apart, opening 24px over 450ms) */}
+        {/* Radial bloom of 10 photorealistic mandarin slices (0 -> 44px, staggered 16ms) */}
         <div
           style={{
             position: 'relative',
@@ -204,9 +220,23 @@ export const PhaseReveal: React.FC<PhaseRevealProps> = ({
           {Array.from({ length: 10 }, (_, index) => {
             const angleDeg = index * 36 - 90;
             const angleRad = (angleDeg * Math.PI) / 180;
-            const radius = bloomed ? 24 : 0;
-            const dx = Math.cos(angleRad) * radius;
-            const dy = Math.sin(angleRad) * radius * 0.82;
+            const radius = bloomed ? 44 : 0;
+            const flowerX = Math.cos(angleRad) * radius;
+            const flowerY = Math.sin(angleRad) * radius * 0.82;
+            const flowerRot = index * 36;
+
+            // Slightly pre-shift toward Phase 4 horseshoe coords during claim handoff
+            const t = index / 9;
+            const hsAngleDeg = 142 + t * (398 - 142);
+            const hsAngleRad = (hsAngleDeg * Math.PI) / 180;
+            const hsX = Math.cos(hsAngleRad) * 94;
+            const hsY = Math.sin(hsAngleRad) * 74 - 8;
+            const hsRot = (hsAngleDeg + 90) * 0.35;
+
+            const dx = claiming ? flowerX * 0.72 + hsX * 0.28 : flowerX;
+            const dy = claiming ? flowerY * 0.72 + hsY * 0.28 : flowerY;
+            const rot = claiming ? flowerRot * 0.75 + hsRot * 0.25 : flowerRot;
+
             const spriteSrc = SLICE_SPRITES[index % SLICE_SPRITES.length];
             const isBroken = brokenAssets[spriteSrc];
 
@@ -219,8 +249,10 @@ export const PhaseReveal: React.FC<PhaseRevealProps> = ({
                   top: '50%',
                   width: 90,
                   height: 90,
-                  transform: `translate(-50%, -50%) translate(${dx.toFixed(1)}px, ${dy.toFixed(1)}px) rotate(${index * 36}deg) scale(${bloomed ? 1 : 0.72})`,
-                  transition: `transform 450ms var(--ease-spring) ${index * 16}ms, opacity 350ms ease ${index * 16}ms`,
+                  transform: `translate(-50%, -50%) translate(${dx.toFixed(1)}px, ${dy.toFixed(1)}px) rotate(${rot.toFixed(1)}deg) scale(${bloomed ? 1 : 0.72})`,
+                  transition: claiming
+                    ? 'transform 340ms cubic-bezier(0.22, 1, 0.36, 1)'
+                    : `transform 460ms var(--ease-spring) ${index * 16}ms, opacity 280ms ease ${index * 16}ms`,
                   opacity: bloomed ? 1 : 0,
                   zIndex: Math.round(10 + Math.sin(angleRad) * 6),
                   pointerEvents: 'none',
@@ -255,11 +287,15 @@ export const PhaseReveal: React.FC<PhaseRevealProps> = ({
             bottom: 18,
             width: 82,
             height: 82,
-            transform: bloomed
-              ? 'rotate(-14deg) scale(1)'
-              : 'rotate(-26deg) scale(0.7)',
-            opacity: bloomed ? 1 : 0,
-            transition: 'transform 520ms var(--ease-spring) 120ms, opacity 400ms ease 120ms',
+            transform: claiming
+              ? 'rotate(-20deg) translateY(10px) scale(0.86)'
+              : bloomed
+                ? 'rotate(-14deg) scale(1)'
+                : 'rotate(-26deg) scale(0.7)',
+            opacity: claiming ? 0 : bloomed ? 1 : 0,
+            transition: claiming
+              ? 'transform 260ms ease, opacity 240ms ease'
+              : 'transform 520ms var(--ease-spring) 120ms, opacity 400ms ease 120ms',
             pointerEvents: 'none',
             zIndex: 22,
           }}
@@ -290,11 +326,15 @@ export const PhaseReveal: React.FC<PhaseRevealProps> = ({
             bottom: 14,
             width: 96,
             height: 96,
-            transform: bloomed
-              ? 'rotate(18deg) scale(1)'
-              : 'rotate(36deg) scale(0.7)',
-            opacity: bloomed ? 1 : 0,
-            transition: 'transform 540ms var(--ease-spring) 150ms, opacity 400ms ease 150ms',
+            transform: claiming
+              ? 'rotate(24deg) translateY(10px) scale(0.86)'
+              : bloomed
+                ? 'rotate(18deg) scale(1)'
+                : 'rotate(36deg) scale(0.7)',
+            opacity: claiming ? 0 : bloomed ? 1 : 0,
+            transition: claiming
+              ? 'transform 260ms ease, opacity 240ms ease'
+              : 'transform 540ms var(--ease-spring) 150ms, opacity 400ms ease 150ms',
             pointerEvents: 'none',
             zIndex: 22,
           }}
@@ -317,14 +357,12 @@ export const PhaseReveal: React.FC<PhaseRevealProps> = ({
           )}
         </div>
 
-        {/* Levitating Golden Slice when present */}
+        {/* Levitating Golden Slice -> arcs up to top-right Ticket Counter on Claim */}
         {result.hasGoldenSlice && (
           <button
             type="button"
-            onClick={() => {
-              maxBridge.hapticImpact('medium');
-              onClaimTicket();
-            }}
+            disabled={claiming}
+            onClick={handleClaim}
             aria-label="Золотая долька — забрать билет"
             style={{
               position: 'absolute',
@@ -332,11 +370,15 @@ export const PhaseReveal: React.FC<PhaseRevealProps> = ({
               top: 12,
               width: 126,
               height: 126,
-              transform: bloomed
-                ? 'translate(-50%, 0) scale(1)'
-                : 'translate(-50%, 54px) scale(0.45)',
-              opacity: bloomed ? 1 : 0,
-              transition: 'transform 620ms var(--ease-spring) 160ms, opacity 420ms ease 160ms',
+              transform: claiming
+                ? 'translate(-50%, 0) translate(105px, -280px) scale(0.24)'
+                : bloomed
+                  ? 'translate(-50%, 0) scale(1)'
+                  : 'translate(-50%, 54px) scale(0.45)',
+              opacity: claiming ? 0 : bloomed ? 1 : 0,
+              transition: claiming
+                ? 'transform 400ms cubic-bezier(0.22, 1, 0.36, 1), opacity 400ms ease-in'
+                : 'transform 620ms var(--ease-spring) 160ms, opacity 420ms ease 160ms',
               zIndex: 30,
               display: 'flex',
               alignItems: 'center',
@@ -347,7 +389,7 @@ export const PhaseReveal: React.FC<PhaseRevealProps> = ({
               style={{
                 width: '100%',
                 height: '100%',
-                animation: 'goldenFloat 2.8s ease-in-out infinite',
+                animation: claiming ? 'none' : 'goldenFloat 2.8s ease-in-out infinite',
                 filter:
                   'drop-shadow(0 0 18px rgba(255, 194, 52, 0.72)) drop-shadow(0 12px 18px rgba(217, 119, 6, 0.28))',
               }}
@@ -377,6 +419,9 @@ export const PhaseReveal: React.FC<PhaseRevealProps> = ({
           alignItems: 'center',
           textAlign: 'center',
           gap: 10,
+          opacity: claiming ? 0 : 1,
+          transform: claiming ? 'translateY(12px)' : 'translateY(0)',
+          transition: 'opacity 260ms ease, transform 280ms ease',
         }}
       >
         {/* Seeds pill */}
@@ -458,10 +503,8 @@ export const PhaseReveal: React.FC<PhaseRevealProps> = ({
         {/* Primary #FF6B00 pill CTA */}
         <button
           type="button"
-          onClick={() => {
-            maxBridge.hapticImpact('medium');
-            onClaimTicket();
-          }}
+          disabled={claiming}
+          onClick={handleClaim}
           style={{
             width: '100%',
             height: 54,

@@ -38,6 +38,8 @@ export class SoundEngine {
   private peelLoopNoiseSource: AudioBufferSourceNode | null = null;
   private peelLoopFilter: BiquadFilterNode | null = null;
   private peelLoopStopTimer: number | null = null;
+  private peelLoopLastTargetGain = 0;
+  private lastPeelMistAt = 0;
 
   constructor() {
     this.muted = this.readMutedFromStorage();
@@ -226,6 +228,7 @@ export class SoundEngine {
     loopGain.gain.setValueAtTime(0, now);
     loopGain.connect(this.masterGain);
     this.peelLoopGain = loopGain;
+    this.peelLoopLastTargetGain = 0;
 
     const buffer = this.buffers.get('peel_rip_loop');
     if (buffer) {
@@ -237,15 +240,15 @@ export class SoundEngine {
       src.start(now);
       this.peelLoopBufferSource = src;
     } else {
-      // 0-byte procedural fallback: filtered noise loop
+      // 0-byte procedural fallback: warm velvety filtered noise loop
       const src = ctx.createBufferSource();
       src.buffer = this.getNoiseBuffer(ctx);
       src.loop = true;
 
       const filter = ctx.createBiquadFilter();
       filter.type = 'bandpass';
-      filter.frequency.setValueAtTime(1800, now);
-      filter.Q.setValueAtTime(1.4, now);
+      filter.frequency.setValueAtTime(980, now);
+      filter.Q.setValueAtTime(0.85, now);
 
       src.connect(filter);
       filter.connect(loopGain);
@@ -262,15 +265,17 @@ export class SoundEngine {
     const speed = Math.max(0, Number.isFinite(speedPxPerSec) ? speedPxPerSec : 0);
     const norm = clamp(speed / 900, 0, 1);
 
-    const targetRate = clamp(0.75 + norm * (1.35 - 0.75), 0.75, 1.35);
-    const targetGain = this.muted || speed <= 2 ? 0.0 : clamp(0.1 + norm * 0.6, 0.0, 0.7);
+    const targetRate = clamp(0.85 + norm * (1.18 - 0.85), 0.85, 1.18);
+    const targetGain = this.muted || speed <= 2 ? 0.0 : clamp(0.08 + norm * 0.34, 0.0, 0.42);
+    const tau = targetGain >= this.peelLoopLastTargetGain ? 0.085 : 0.14;
+    this.peelLoopLastTargetGain = targetGain;
 
-    this.peelLoopGain.gain.setTargetAtTime(targetGain, now, 0.045);
+    this.peelLoopGain.gain.setTargetAtTime(targetGain, now, tau);
 
     if (this.peelLoopBufferSource) {
-      this.peelLoopBufferSource.playbackRate.setTargetAtTime(targetRate, now, 0.045);
+      this.peelLoopBufferSource.playbackRate.setTargetAtTime(targetRate, now, tau);
     } else if (this.peelLoopFilter) {
-      this.peelLoopFilter.frequency.setTargetAtTime(1100 + norm * 1650, now, 0.045);
+      this.peelLoopFilter.frequency.setTargetAtTime(760 + norm * 880, now, tau);
     }
   }
 
@@ -280,17 +285,19 @@ export class SoundEngine {
       return;
     }
     const now = this.ctx.currentTime;
-    this.peelLoopGain.gain.setTargetAtTime(0, now, 0.02);
+    this.peelLoopLastTargetGain = 0;
+    this.peelLoopGain.gain.setTargetAtTime(0, now, 0.045);
 
     if (this.peelLoopStopTimer !== null) {
       window.clearTimeout(this.peelLoopStopTimer);
     }
     this.peelLoopStopTimer = window.setTimeout(() => {
       this.stopPeelLoopImmediate();
-    }, 60);
+    }, 140);
   }
 
   private stopPeelLoopImmediate(): void {
+    this.peelLoopLastTargetGain = 0;
     if (this.peelLoopStopTimer !== null) {
       window.clearTimeout(this.peelLoopStopTimer);
       this.peelLoopStopTimer = null;
@@ -333,7 +340,18 @@ export class SoundEngine {
     if (this.muted) return;
     const scale = clamp(gainScale, 0, 1.5);
     if (this.playBuffer('oil_spray', 0.85 * scale, 1.0)) return;
-    this.synthOilSpray(scale);
+    this.synthOilSpray(scale, 1.0);
+  }
+
+  public playPeelMist(): void {
+    if (this.muted) return;
+    const nowMs = typeof performance !== 'undefined' ? performance.now() : Date.now();
+    if (nowMs - this.lastPeelMistAt < 520) return;
+    this.lastPeelMistAt = nowMs;
+
+    const rate = 0.9 + Math.random() * (1.12 - 0.9);
+    if (this.playBuffer('oil_spray', 0.24, rate)) return;
+    this.synthOilSpray(0.28, rate);
   }
 
   public playPluck(): void {
@@ -349,6 +367,12 @@ export class SoundEngine {
     if (this.muted) return;
     if (this.playBuffer('gloss_ding', 0.85, 1.0)) return;
     this.synthGlossDing();
+  }
+
+  public playTicketChime(): void {
+    if (this.muted) return;
+    if (this.playBuffer('gloss_ding', 0.35, 1.28)) return;
+    this.synthTicketChime();
   }
 
   public playRevealBloom(): void {
@@ -414,22 +438,27 @@ export class SoundEngine {
     if (!ctx || !this.masterGain) return;
     const now = ctx.currentTime;
 
-    const osc = ctx.createOscillator();
-    osc.type = 'triangle';
-    osc.frequency.setValueAtTime(340, now);
-    osc.frequency.exponentialRampToValueAtTime(110, now + 0.07);
+    const noise = ctx.createBufferSource();
+    noise.buffer = this.getNoiseBuffer(ctx);
+
+    const filter = ctx.createBiquadFilter();
+    filter.type = 'bandpass';
+    filter.frequency.setValueAtTime(760, now);
+    filter.Q.setValueAtTime(0.9, now);
 
     const g = ctx.createGain();
-    g.gain.setValueAtTime(0.35, now);
-    g.gain.exponentialRampToValueAtTime(0.001, now + 0.12);
+    g.gain.setValueAtTime(0.001, now);
+    g.gain.linearRampToValueAtTime(0.38, now + 0.008);
+    g.gain.exponentialRampToValueAtTime(0.001, now + 0.16);
 
-    osc.connect(g);
+    noise.connect(filter);
+    filter.connect(g);
     g.connect(this.masterGain);
-    osc.start(now);
-    osc.stop(now + 0.13);
+    noise.start(now);
+    noise.stop(now + 0.18);
   }
 
-  private synthOilSpray(gainScale: number): void {
+  private synthOilSpray(gainScale: number, rate = 1.0): void {
     const ctx = this.ensureContext();
     if (!ctx || !this.masterGain) return;
     const now = ctx.currentTime;
@@ -438,12 +467,13 @@ export class SoundEngine {
     noise.buffer = this.getNoiseBuffer(ctx);
 
     const filter = ctx.createBiquadFilter();
-    filter.type = 'highpass';
-    filter.frequency.setValueAtTime(2800, now);
+    filter.type = 'bandpass';
+    filter.frequency.setValueAtTime(3400 * rate, now);
+    filter.Q.setValueAtTime(0.75, now);
 
     const g = ctx.createGain();
     g.gain.setValueAtTime(0.001, now);
-    g.gain.linearRampToValueAtTime(0.45 * gainScale, now + 0.006);
+    g.gain.linearRampToValueAtTime(0.36 * gainScale, now + 0.01);
     g.gain.exponentialRampToValueAtTime(0.001, now + 0.24);
 
     noise.connect(filter);
@@ -494,6 +524,28 @@ export class SoundEngine {
       g.connect(this.masterGain);
       osc.start(now);
       osc.stop(now + 0.45);
+    }
+  }
+
+  private synthTicketChime(): void {
+    const ctx = this.ensureContext();
+    if (!ctx || !this.masterGain) return;
+    const now = ctx.currentTime;
+
+    for (const freq of [1339.5, 1687.7, 2007.0, 2528.7]) {
+      const osc = ctx.createOscillator();
+      osc.type = 'sine';
+      osc.frequency.setValueAtTime(freq, now);
+
+      const g = ctx.createGain();
+      g.gain.setValueAtTime(0.001, now);
+      g.gain.linearRampToValueAtTime(0.09, now + 0.006);
+      g.gain.exponentialRampToValueAtTime(0.001, now + 0.34);
+
+      osc.connect(g);
+      g.connect(this.masterGain);
+      osc.start(now);
+      osc.stop(now + 0.36);
     }
   }
 

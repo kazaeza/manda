@@ -1,5 +1,22 @@
-import React, { useEffect, useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import type { GamePhase, UserStats } from '../types/game';
+
+function getGameplayStepIndex(phase: GamePhase, prankOpen: boolean): number | null {
+  if (prankOpen) return null;
+  switch (phase) {
+    case 'IDLE_STEM':
+    case 'PEELING_SPIRAL':
+      return 0;
+    case 'PLUCKING_ALBEDO':
+      return 1;
+    case 'REVEAL_LOOT':
+      return 2;
+    case 'SHARE_SLICES':
+      return 3;
+    default:
+      return null;
+  }
+}
 
 export interface TopChromeProps {
   phase: GamePhase;
@@ -25,6 +42,18 @@ export const TopChrome: React.FC<TopChromeProps> = ({
   onRestart,
 }) => {
   const [drawerOpen, setDrawerOpen] = useState(false);
+  const [ticketPulse, setTicketPulse] = useState(false);
+  const prevTicketsRef = useRef(stats.ticketsTotal);
+
+  useEffect(() => {
+    if (stats.ticketsTotal > prevTicketsRef.current) {
+      setTicketPulse(true);
+      const t = window.setTimeout(() => setTicketPulse(false), 480);
+      prevTicketsRef.current = stats.ticketsTotal;
+      return () => window.clearTimeout(t);
+    }
+    prevTicketsRef.current = stats.ticketsTotal;
+  }, [stats.ticketsTotal]);
 
   useEffect(() => {
     if (!drawerOpen) return;
@@ -39,6 +68,7 @@ export const TopChrome: React.FC<TopChromeProps> = ({
 
   const isBackMode =
     prankOpen || phase === 'INBOUND_SLICE' || phase === 'INBOUND_PRANK';
+  const stepIndex = getGameplayStepIndex(phase, prankOpen);
   const title =
     prankOpen
       ? 'Пшикнуть корочкой'
@@ -53,7 +83,7 @@ export const TopChrome: React.FC<TopChromeProps> = ({
           position: 'relative',
           zIndex: 30,
           display: 'grid',
-          gridTemplateColumns: '72px 1fr 72px',
+          gridTemplateColumns: '1fr auto 1fr',
           alignItems: 'center',
           height: 52,
           paddingLeft: 8,
@@ -103,24 +133,69 @@ export const TopChrome: React.FC<TopChromeProps> = ({
           </button>
         </div>
 
-        {/* Center Title */}
+        {/* Center Title + Subtle 4-Step Journey Progress Indicator */}
         <div
           style={{
-            textAlign: 'center',
-            fontSize: 17,
-            fontWeight: 700,
-            letterSpacing: '-0.01em',
-            color: 'var(--ink-primary)',
-            whiteSpace: 'nowrap',
-            overflow: 'hidden',
-            textOverflow: 'ellipsis',
+            display: 'flex',
+            flexDirection: 'column',
+            alignItems: 'center',
+            justifyContent: 'center',
+            minWidth: 0,
             userSelect: 'none',
           }}
         >
-          {title}
+          <div
+            style={{
+              textAlign: 'center',
+              fontSize: 16,
+              fontWeight: 700,
+              lineHeight: 1.15,
+              letterSpacing: '-0.01em',
+              color: 'var(--ink-primary)',
+              whiteSpace: 'nowrap',
+              overflow: 'hidden',
+              textOverflow: 'ellipsis',
+            }}
+          >
+            {title}
+          </div>
+          {stepIndex !== null && (
+            <div
+              aria-label={`Шаг ${stepIndex + 1} из 4`}
+              style={{
+                display: 'flex',
+                alignItems: 'center',
+                justifyContent: 'center',
+                gap: 4,
+                marginTop: 4,
+              }}
+            >
+              {[0, 1, 2, 3].map((idx) => {
+                const isActive = idx === stepIndex;
+                const isPast = idx < stepIndex;
+                return (
+                  <span
+                    key={idx}
+                    style={{
+                      display: 'inline-block',
+                      height: 3.5,
+                      width: isActive ? 16 : 4,
+                      borderRadius: 999,
+                      backgroundColor: isActive
+                        ? '#FF6B00'
+                        : isPast
+                          ? 'rgba(255, 107, 0, 0.36)'
+                          : 'rgba(24, 24, 27, 0.16)',
+                      transition: 'width 260ms var(--ease-spring), background-color 220ms ease',
+                    }}
+                  />
+                );
+              })}
+            </div>
+          )}
         </div>
 
-        {/* Right: Compact Speaker Toggle + Menu (⋮) */}
+        {/* Right: Compact Ticket Counter Pill + Speaker Toggle + Menu (⋮) */}
         <div
           style={{
             display: 'flex',
@@ -129,6 +204,48 @@ export const TopChrome: React.FC<TopChromeProps> = ({
             gap: 2,
           }}
         >
+          <button
+            type="button"
+            onClick={() => setDrawerOpen(true)}
+            aria-label={`Билетов в розыгрыше: ${stats.ticketsTotal}`}
+            title="Твои билеты"
+            style={{
+              height: 28,
+              padding: '0 8px',
+              borderRadius: 999,
+              display: 'inline-flex',
+              alignItems: 'center',
+              justifyContent: 'center',
+              gap: 4,
+              backgroundColor: ticketPulse
+                ? 'rgba(255, 107, 0, 0.2)'
+                : 'rgba(255, 107, 0, 0.1)',
+              border: '1px solid rgba(255, 107, 0, 0.22)',
+              color: 'var(--citrus-signal)',
+              fontSize: 12,
+              fontWeight: 800,
+              marginRight: 2,
+              animation: ticketPulse ? 'ticketBounce 460ms var(--ease-spring)' : 'none',
+              transition: 'background-color 200ms ease',
+            }}
+          >
+            <svg width="13" height="13" viewBox="0 0 24 24" fill="none" aria-hidden="true">
+              <path
+                d="M3 8.5A2.5 2.5 0 015.5 6h13A2.5 2.5 0 0121 8.5V10a2 2 0 100 4v1.5a2.5 2.5 0 01-2.5 2.5h-13A2.5 2.5 0 013 15.5V14a2 2 0 100-4V8.5z"
+                stroke="currentColor"
+                strokeWidth="2"
+                strokeLinejoin="round"
+              />
+              <path
+                d="M9.5 6.5v11"
+                stroke="currentColor"
+                strokeWidth="1.7"
+                strokeDasharray="2 2.5"
+                strokeLinecap="round"
+              />
+            </svg>
+            <span className="tabular-nums">{stats.ticketsTotal}</span>
+          </button>
           <button
             type="button"
             onClick={onToggleMute}
@@ -385,6 +502,20 @@ export const TopChrome: React.FC<TopChromeProps> = ({
           to {
             opacity: 1;
             transform: translateY(0) scale(1);
+          }
+        }
+        @keyframes ticketBounce {
+          0% {
+            transform: scale(1);
+          }
+          38% {
+            transform: scale(1.24);
+          }
+          72% {
+            transform: scale(0.94);
+          }
+          100% {
+            transform: scale(1);
           }
         }
       `}</style>

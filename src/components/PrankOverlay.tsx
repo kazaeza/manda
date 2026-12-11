@@ -2,7 +2,7 @@ import React, { useCallback, useEffect, useRef, useState } from 'react';
 import { apiClient } from '../api/apiClient';
 import { soundEngine } from '../audio/soundEngine';
 import * as maxBridge from '../bridge/maxBridge';
-import { ASSET_URLS } from '../engine/sceneLayout';
+import { ASSET_URLS, loadImage } from '../engine/sceneLayout';
 import type { PrankOverlayProps } from '../types/game';
 
 interface OilBurstDrop {
@@ -17,7 +17,14 @@ interface OilBurstDrop {
   maxLife: number;
 }
 
+interface Vec2 {
+  x: number;
+  y: number;
+}
+
 const HOLD_DURATION_MS = 450;
+const PEEL_SEGMENTS = 24;
+const PEEL_CANVAS_SIZE = 260;
 
 export const PrankOverlay: React.FC<PrankOverlayProps> = ({
   open,
@@ -26,19 +33,35 @@ export const PrankOverlay: React.FC<PrankOverlayProps> = ({
   onPrankSent,
 }) => {
   const [holdProgress, setHoldProgress] = useState(0);
-  const [squeezeScale, setSqueezeScale] = useState(1);
   const [spraying, setSpraying] = useState(false);
   const [statusNote, setStatusNote] = useState<string | null>(null);
-  const [brokenPeel, setBrokenPeel] = useState(false);
 
-  const canvasRef = useRef<HTMLCanvasElement | null>(null);
+  const sprayCanvasRef = useRef<HTMLCanvasElement | null>(null);
+  const peelCanvasRef = useRef<HTMLCanvasElement | null>(null);
+  const peelZoneRef = useRef<HTMLDivElement | null>(null);
+
   const dropsRef = useRef<OilBurstDrop[]>([]);
-  const rafRef = useRef<number | null>(null);
+  const sprayFlashRef = useRef<{ x: number; y: number; life: number; maxLife: number } | null>(null);
+  const sprayRafRef = useRef<number | null>(null);
+
+  const peelRafRef = useRef<number | null>(null);
   const holdRafRef = useRef<number | null>(null);
   const holdStartRef = useRef<number | null>(null);
   const triggeredRef = useRef(false);
   const activePointersRef = useRef<Map<number, { x: number; y: number }>>(new Map());
   const pinchStartDistRef = useRef<number | null>(null);
+
+  // Live bend animation state (0 = natural convex arch, 1 = tightly folded toward orange rind)
+  const targetBendRef = useRef(0);
+  const currentBendRef = useRef(0);
+  const bendVelRef = useRef(0);
+  const hapticStepRef = useRef(0);
+
+  // Loaded peel textures (with warm gradient fallback while loading)
+  const outerImgRef = useRef<HTMLImageElement | null>(null);
+  const innerImgRef = useRef<HTMLImageElement | null>(null);
+  const outerPatternRef = useRef<CanvasPattern | null>(null);
+  const innerPatternRef = useRef<CanvasPattern | null>(null);
 
   // Sync MAX BackButton while overlay is open
   useEffect(() => {
@@ -51,26 +74,361 @@ export const PrankOverlay: React.FC<PrankOverlayProps> = ({
     };
   }, [open, onClose]);
 
-  // Reset state whenever opened/closed
+  // Preload peel outer & inner textures when opened
+  useEffect(() => {
+    if (!open) return;
+    let cancelled = false;
+
+    void loadImage(ASSET_URLS.peelOuter)
+      .then((img) => {
+        if (!cancelled) {
+          outerImgRef.current = img;
+          outerPatternRef.current = null;
+        }
+      })
+      .catch(() => undefined);
+
+    void loadImage(ASSET_URLS.peelInner)
+      .then((img) => {
+        if (!cancelled) {
+          innerImgRef.current = img;
+          innerPatternRef.current = null;
+        }
+      })
+      .catch(() => undefined);
+
+    return () => {
+      cancelled = true;
+    };
+  }, [open]);
+
+  // Reset state whenever closed
   useEffect(() => {
     if (!open) {
       setHoldProgress(0);
-      setSqueezeScale(1);
       setSpraying(false);
       setStatusNote(null);
       triggeredRef.current = false;
+      targetBendRef.current = 0;
+      currentBendRef.current = 0;
+      bendVelRef.current = 0;
+      hapticStepRef.current = 0;
       activePointersRef.current.clear();
       pinchStartDistRef.current = null;
       dropsRef.current = [];
+      sprayFlashRef.current = null;
       if (holdRafRef.current !== null) {
         window.cancelAnimationFrame(holdRafRef.current);
         holdRafRef.current = null;
       }
-      if (rafRef.current !== null) {
-        window.cancelAnimationFrame(rafRef.current);
-        rafRef.current = null;
+      if (sprayRafRef.current !== null) {
+        window.cancelAnimationFrame(sprayRafRef.current);
+        sprayRafRef.current = null;
+      }
+      if (peelRafRef.current !== null) {
+        window.cancelAnimationFrame(peelRafRef.current);
+        peelRafRef.current = null;
       }
     }
+  }, [open]);
+
+  const updateProgressiveHaptics = useCallback((bend: number) => {
+    if (bend >= 0.85 && hapticStepRef.current < 3) {
+      hapticStepRef.current = 3;
+      maxBridge.hapticSelection();
+    } else if (bend >= 0.6 && hapticStepRef.current < 2) {
+      hapticStepRef.current = 2;
+      maxBridge.hapticSelection();
+    } else if (bend >= 0.3 && hapticStepRef.current < 1) {
+      hapticStepRef.current = 1;
+      maxBridge.hapticSelection();
+    }
+  }, []);
+
+  // 60fps 2D Canvas dynamically bending 24-segment tangerine peel strip
+  useEffect(() => {
+    if (!open) return;
+    const canvas = peelCanvasRef.current;
+    if (!canvas) return;
+    const ctx = canvas.getContext('2d');
+    if (!ctx) return;
+
+    const dpr = Math.min(window.devicePixelRatio || 1, 2);
+    canvas.width = Math.round(PEEL_CANVAS_SIZE * dpr);
+    canvas.height = Math.round(PEEL_CANVAS_SIZE * dpr);
+
+    let lastTs = performance.now();
+
+    const drawPeel = (now: number) => {
+      const dt = Math.min(0.05, (now - lastTs) / 1000);
+      lastTs = now;
+
+      // Spring-damper physics for tactile bend & snap recoil
+      const stiffness = triggeredRef.current ? 340 : 210;
+      const damping = triggeredRef.current ? 19 : 22;
+      const accel =
+        (targetBendRef.current - currentBendRef.current) * stiffness -
+        bendVelRef.current * damping;
+      bendVelRef.current += accel * dt;
+      currentBendRef.current += bendVelRef.current * dt;
+
+      const bend = Math.max(-0.08, Math.min(1.18, currentBendRef.current));
+      const clampedBend = Math.max(0, Math.min(1, bend));
+
+      // Subtle tension micro-tremor when bend > 0.7
+      let tremorX = 0;
+      let tremorY = 0;
+      if (clampedBend > 0.7 && !triggeredRef.current) {
+        const amp = ((clampedBend - 0.7) / 0.3) * 2.1;
+        tremorX = Math.sin(now * 0.068) * amp;
+        tremorY = Math.cos(now * 0.083) * amp * 0.75;
+      }
+
+      ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+      ctx.clearRect(0, 0, PEEL_CANVAS_SIZE, PEEL_CANVAS_SIZE);
+
+      const cx = PEEL_CANVAS_SIZE * 0.5 + tremorX;
+      // Shift center crease slightly downward as tips rise upward so the folded peel stays centered
+      const creaseY = PEEL_CANVAS_SIZE * 0.5 + 8 + bend * 36 + tremorY;
+
+      // Build 25 centerline points (24 segments) by integrating arc length from center outward
+      // so strip length stays physically invariant as it bends UPWARD/INWARD toward the orange rind!
+      const halfSegs = PEEL_SEGMENTS / 2;
+      const halfLen = 84;
+      const ds = halfLen / halfSegs;
+
+      const rightPts: Vec2[] = [{ x: cx, y: creaseY }];
+      let rx = cx;
+      let ry = creaseY;
+
+      for (let k = 1; k <= halfSegs; k++) {
+        const u = k / halfSegs;
+        // At rest (bend = 0): natural fruit arch curving gently downward (+angle)
+        // As bend -> 1: sharp bend UPWARD & INWARD toward orange rind side (-angle past -PI/2!)
+        const thetaRest = 0.4 * u;
+        const thetaBent = -1.82 * Math.pow(u, 0.74);
+        const theta = thetaRest + (thetaBent - thetaRest) * bend;
+        rx += Math.cos(theta) * ds;
+        ry += Math.sin(theta) * ds;
+        rightPts.push({ x: rx, y: ry });
+      }
+
+      // Assemble full strip from left tip (i=0) to center (i=12) to right tip (i=24)
+      const centerPts: Vec2[] = [];
+      for (let k = halfSegs; k >= 1; k--) {
+        const p = rightPts[k];
+        centerPts.push({ x: cx - (p.x - cx), y: p.y });
+      }
+      for (let k = 0; k <= halfSegs; k++) {
+        centerPts.push(rightPts[k]);
+      }
+
+      // Compute outward-orange normal (points UP / toward orange rind side)
+      const normals: Vec2[] = [];
+      for (let i = 0; i < centerPts.length; i++) {
+        const prev = centerPts[Math.max(0, i - 1)];
+        const next = centerPts[Math.min(centerPts.length - 1, i + 1)];
+        const tx = next.x - prev.x;
+        const ty = next.y - prev.y;
+        const len = Math.hypot(tx, ty) || 1;
+        // Tangent goes left->right; rotating -90° gives upward normal (ty/len, -tx/len)
+        normals.push({ x: ty / len, y: -tx / len });
+      }
+
+      // Build ribbon polygons:
+      // - Orange outer rind ribbon (top / facing viewer & upward into the fold)
+      // - Creamy #F5EFE4 spongy pith band (~6.5px thick along the underside)
+      const outerTop: Vec2[] = [];
+      const midLine: Vec2[] = [];
+      const pithBottom: Vec2[] = [];
+
+      for (let i = 0; i < centerPts.length; i++) {
+        const t = i / PEEL_SEGMENTS;
+        const s = t * 2 - 1; // -1..1
+        // Organic fleshy taper toward the two ends of the peel strip
+        const taper = 0.48 + 0.52 * Math.pow(Math.max(0, 1 - s * s), 0.42);
+        // Orange rind face thickness in 3/4 view + spongy pith edge (~6.5px)
+        const orangeH = 22 * taper;
+        const pithH = 7.2 * (0.65 + 0.35 * taper);
+
+        const p = centerPts[i];
+        const n = normals[i];
+
+        outerTop.push({ x: p.x + n.x * orangeH, y: p.y + n.y * orangeH });
+        midLine.push({ x: p.x, y: p.y });
+        pithBottom.push({ x: p.x - n.x * pithH, y: p.y - n.y * pithH });
+      }
+
+      // 1. Soft studio contact shadow underneath the peel
+      ctx.save();
+      const shadowW = 78 - clampedBend * 32;
+      const shadowY = creaseY + 26 - clampedBend * 4;
+      const shadowGrad = ctx.createRadialGradient(cx, shadowY, 6, cx, shadowY, shadowW);
+      shadowGrad.addColorStop(0, 'rgba(24, 24, 27, 0.20)');
+      shadowGrad.addColorStop(0.6, 'rgba(24, 24, 27, 0.07)');
+      shadowGrad.addColorStop(1, 'rgba(24, 24, 27, 0)');
+      ctx.fillStyle = shadowGrad;
+      ctx.beginPath();
+      ctx.ellipse(cx, shadowY, shadowW, 18, 0, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.restore();
+
+      // Helper to trace closed ribbon between two edge point arrays
+      const traceRibbon = (edgeA: Vec2[], edgeB: Vec2[]) => {
+        ctx.beginPath();
+        ctx.moveTo(edgeA[0].x, edgeA[0].y);
+        for (let i = 1; i < edgeA.length; i++) {
+          ctx.lineTo(edgeA[i].x, edgeA[i].y);
+        }
+        for (let i = edgeB.length - 1; i >= 0; i--) {
+          ctx.lineTo(edgeB[i].x, edgeB[i].y);
+        }
+        ctx.closePath();
+      };
+
+      // 2. Creamy spongy white pith underside (#F5EFE4)
+      ctx.save();
+      traceRibbon(midLine, pithBottom);
+
+      if (innerImgRef.current && !innerPatternRef.current) {
+        innerPatternRef.current = ctx.createPattern(innerImgRef.current, 'repeat');
+      }
+      if (innerPatternRef.current) {
+        ctx.fillStyle = '#F5EFE4';
+        ctx.fill();
+        ctx.save();
+        ctx.clip();
+        ctx.globalAlpha = 0.55;
+        ctx.fillStyle = innerPatternRef.current;
+        ctx.fillRect(0, 0, PEEL_CANVAS_SIZE, PEEL_CANVAS_SIZE);
+        ctx.restore();
+      } else {
+        const pithGrad = ctx.createLinearGradient(0, creaseY - 40, 0, creaseY + 24);
+        pithGrad.addColorStop(0, '#FBF7F0');
+        pithGrad.addColorStop(0.55, '#F5EFE4');
+        pithGrad.addColorStop(1, '#E4DAC8');
+        ctx.fillStyle = pithGrad;
+        ctx.fill();
+      }
+      ctx.strokeStyle = 'rgba(182, 166, 142, 0.55)';
+      ctx.lineWidth = 1;
+      ctx.stroke();
+      ctx.restore();
+
+      // 3. Dimpled orange outer rind (top face, folding inward onto itself as bend -> 1)
+      ctx.save();
+      traceRibbon(outerTop, midLine);
+
+      const rindGrad = ctx.createLinearGradient(cx - 75, creaseY - 70, cx + 75, creaseY + 20);
+      rindGrad.addColorStop(0, '#FF9B35');
+      rindGrad.addColorStop(0.32, '#FF7414');
+      rindGrad.addColorStop(0.5, '#F25C00');
+      rindGrad.addColorStop(0.72, '#FF7D1F');
+      rindGrad.addColorStop(1, '#E65800');
+      ctx.fillStyle = rindGrad;
+      ctx.fill();
+
+      ctx.clip();
+
+      // Overlay photorealistic outer rind texture if loaded
+      if (outerImgRef.current && !outerPatternRef.current) {
+        outerPatternRef.current = ctx.createPattern(outerImgRef.current, 'repeat');
+      }
+      if (outerPatternRef.current) {
+        ctx.save();
+        ctx.globalAlpha = 0.72;
+        ctx.translate(cx - 110, creaseY - 110);
+        ctx.scale(0.38, 0.38);
+        ctx.fillStyle = outerPatternRef.current;
+        ctx.fillRect(0, 0, 760, 760);
+        ctx.restore();
+      }
+
+      // Subtle tactile citrus oil-gland dimples along the strip
+      ctx.fillStyle = 'rgba(168, 52, 0, 0.22)';
+      for (let i = 2; i < centerPts.length - 2; i += 2) {
+        const p = centerPts[i];
+        const n = normals[i];
+        const offset = i % 4 === 0 ? 11 : 6;
+        ctx.beginPath();
+        ctx.arc(p.x + n.x * offset, p.y + n.y * offset, 1.35, 0, Math.PI * 2);
+        ctx.fill();
+      }
+
+      // Top ridge specular highlight (oil sheen)
+      ctx.beginPath();
+      for (let i = 1; i < outerTop.length - 1; i++) {
+        const p = outerTop[i];
+        const n = normals[i];
+        const sx = p.x - n.x * 3.5;
+        const sy = p.y - n.y * 3.5;
+        if (i === 1) ctx.moveTo(sx, sy);
+        else ctx.lineTo(sx, sy);
+      }
+      ctx.strokeStyle = `rgba(255, 240, 205, ${0.34 + clampedBend * 0.28})`;
+      ctx.lineWidth = 2.6;
+      ctx.lineCap = 'round';
+      ctx.stroke();
+
+      // Compression shadow & pressurized oil glint inside the fold crease as bend increases
+      if (clampedBend > 0.15) {
+        const creaseAlpha = (clampedBend - 0.15) / 0.85;
+        const creaseGrad = ctx.createRadialGradient(
+          cx,
+          creaseY - 10,
+          2,
+          cx,
+          creaseY - 10,
+          28,
+        );
+        creaseGrad.addColorStop(0, `rgba(140, 38, 0, ${(creaseAlpha * 0.42).toFixed(3)})`);
+        creaseGrad.addColorStop(1, 'rgba(140, 38, 0, 0)');
+        ctx.fillStyle = creaseGrad;
+        ctx.fillRect(cx - 32, creaseY - 40, 64, 54);
+      }
+
+      ctx.restore();
+
+      // Crisp warm border around outer rind
+      ctx.save();
+      traceRibbon(outerTop, midLine);
+      ctx.strokeStyle = 'rgba(196, 68, 0, 0.45)';
+      ctx.lineWidth = 1.1;
+      ctx.stroke();
+      ctx.restore();
+
+      // Highlight the compressed oil-gland burst point at the orange crease when nearly ready
+      if (clampedBend > 0.45) {
+        const glow = (clampedBend - 0.45) / 0.55;
+        ctx.save();
+        const glintGrad = ctx.createRadialGradient(
+          cx,
+          creaseY - 16,
+          1,
+          cx,
+          creaseY - 16,
+          18 + glow * 14,
+        );
+        glintGrad.addColorStop(0, `rgba(255, 244, 196, ${(glow * 0.85).toFixed(3)})`);
+        glintGrad.addColorStop(0.5, `rgba(255, 168, 38, ${(glow * 0.35).toFixed(3)})`);
+        glintGrad.addColorStop(1, 'rgba(255, 168, 38, 0)');
+        ctx.fillStyle = glintGrad;
+        ctx.beginPath();
+        ctx.arc(cx, creaseY - 16, 18 + glow * 14, 0, Math.PI * 2);
+        ctx.fill();
+        ctx.restore();
+      }
+
+      peelRafRef.current = window.requestAnimationFrame(drawPeel);
+    };
+
+    peelRafRef.current = window.requestAnimationFrame(drawPeel);
+    return () => {
+      if (peelRafRef.current !== null) {
+        window.cancelAnimationFrame(peelRafRef.current);
+        peelRafRef.current = null;
+      }
+    };
   }, [open]);
 
   const stopHoldLoop = useCallback(() => {
@@ -79,12 +437,13 @@ export const PrankOverlay: React.FC<PrankOverlayProps> = ({
       window.cancelAnimationFrame(holdRafRef.current);
       holdRafRef.current = null;
     }
+    hapticStepRef.current = 0;
+    targetBendRef.current = 0;
     setHoldProgress(0);
-    setSqueezeScale(1);
   }, []);
 
   const startDropletCanvasLoop = useCallback(() => {
-    const canvas = canvasRef.current;
+    const canvas = sprayCanvasRef.current;
     if (!canvas) return;
     const ctx = canvas.getContext('2d');
     if (!ctx) return;
@@ -96,27 +455,34 @@ export const PrankOverlay: React.FC<PrankOverlayProps> = ({
     canvas.width = Math.round(w * dpr);
     canvas.height = Math.round(h * dpr);
 
-    // Spawn 40 refractive translucent oil droplets from peel center
-    const cx = w * 0.5;
-    const cy = h * 0.45;
+    // Originate spray right from the compressed orange fold crease on screen
+    const peelRect = peelZoneRef.current?.getBoundingClientRect();
+    const originX = peelRect ? peelRect.left + peelRect.width * 0.5 : w * 0.5;
+    const originY = peelRect ? peelRect.top + peelRect.height * 0.54 : h * 0.48;
+
+    // Directional high-velocity cone jet of 45 refractive citrus oil droplets
+    // spraying UPWARD / FORWARD out of the orange crease (angle = -PI/2 ± 0.72 rad)
     const drops: OilBurstDrop[] = [];
-    for (let i = 0; i < 40; i++) {
-      const angle = (Math.PI * 2 * i) / 40 + (Math.random() - 0.5) * 0.35;
-      const speed = 220 + Math.random() * 540;
-      const stuck = i % 3 === 0 || i < 14;
+    for (let i = 0; i < 45; i++) {
+      // Bias slightly tighter near center of cone with full ±0.72 rad spread
+      const spread = (Math.random() - 0.5) * 1.44;
+      const angle = -Math.PI / 2 + spread;
+      const speed = 340 + Math.random() * 640;
+      const stuck = i % 3 === 0 || i < 18;
       drops.push({
-        x: cx + (Math.random() - 0.5) * 28,
-        y: cy + (Math.random() - 0.5) * 24,
+        x: originX + (Math.random() - 0.5) * 16,
+        y: originY + (Math.random() - 0.5) * 10,
         vx: Math.cos(angle) * speed,
-        vy: Math.sin(angle) * speed - 90,
-        radius: stuck ? 4.5 + Math.random() * 7.5 : 2.5 + Math.random() * 4.5,
-        alpha: 0.92,
+        vy: Math.sin(angle) * speed,
+        radius: stuck ? 4.4 + Math.random() * 7.8 : 2.1 + Math.random() * 4.0,
+        alpha: 0.94,
         stuck,
         life: 0,
-        maxLife: stuck ? 2.4 + Math.random() * 0.6 : 0.75 + Math.random() * 0.35,
+        maxLife: stuck ? 2.3 + Math.random() * 0.5 : 0.65 + Math.random() * 0.35,
       });
     }
     dropsRef.current = drops;
+    sprayFlashRef.current = { x: originX, y: originY - 12, life: 0, maxLife: 0.18 };
 
     let lastTs = performance.now();
     const tick = (now: number) => {
@@ -126,27 +492,59 @@ export const PrankOverlay: React.FC<PrankOverlayProps> = ({
       ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
       ctx.clearRect(0, 0, w, h);
 
+      // Brief pressurized citrus mist cone flash at the crease
+      if (sprayFlashRef.current) {
+        const flash = sprayFlashRef.current;
+        flash.life += dt;
+        if (flash.life < flash.maxLife) {
+          const p = flash.life / flash.maxLife;
+          ctx.save();
+          ctx.globalAlpha = (1 - p) * 0.48;
+          ctx.beginPath();
+          ctx.moveTo(flash.x, flash.y);
+          const coneLen = 90 + p * 140;
+          ctx.arc(flash.x, flash.y, coneLen, -Math.PI / 2 - 0.72, -Math.PI / 2 + 0.72);
+          ctx.closePath();
+          const coneGrad = ctx.createRadialGradient(
+            flash.x,
+            flash.y,
+            4,
+            flash.x,
+            flash.y,
+            coneLen,
+          );
+          coneGrad.addColorStop(0, 'rgba(255, 240, 185, 0.92)');
+          coneGrad.addColorStop(0.55, 'rgba(255, 168, 38, 0.34)');
+          coneGrad.addColorStop(1, 'rgba(255, 130, 10, 0)');
+          ctx.fillStyle = coneGrad;
+          ctx.fill();
+          ctx.restore();
+        } else {
+          sprayFlashRef.current = null;
+        }
+      }
+
       let aliveCount = 0;
       for (const drop of dropsRef.current) {
         drop.life += dt;
         if (drop.life >= drop.maxLife) continue;
         aliveCount += 1;
 
-        if (drop.stuck && drop.life > 0.14) {
-          // Stick to glass and slowly slide/evaporate
-          drop.vx *= 0.82;
-          drop.vy = Math.min(drop.vy * 0.82 + 12 * dt, 18);
+        if (drop.stuck && drop.life > 0.16) {
+          // Splat onto screen glass, slide slightly downward, and evaporate over ~2.5s
+          drop.vx *= 0.8;
+          drop.vy = Math.min(drop.vy * 0.8 + 14 * dt, 16);
         } else {
-          drop.vy += 680 * dt;
-          drop.vx *= 0.96;
+          drop.vy += 520 * dt;
+          drop.vx *= 0.97;
         }
         drop.x += drop.vx * dt;
         drop.y += drop.vy * dt;
 
         const progress = drop.life / drop.maxLife;
         const opacity = drop.stuck
-          ? (1 - Math.pow(progress, 1.8)) * 0.85
-          : (1 - progress) * 0.9;
+          ? (1 - Math.pow(progress, 1.75)) * 0.88
+          : (1 - progress) * 0.92;
 
         ctx.save();
         ctx.globalAlpha = Math.max(0, opacity);
@@ -160,20 +558,20 @@ export const PrankOverlay: React.FC<PrankOverlayProps> = ({
           drop.y,
           drop.radius,
         );
-        grad.addColorStop(0, 'rgba(255, 248, 225, 0.95)');
-        grad.addColorStop(0.55, 'rgba(255, 198, 92, 0.45)');
-        grad.addColorStop(1, 'rgba(255, 130, 10, 0.68)');
+        grad.addColorStop(0, 'rgba(255, 249, 228, 0.96)');
+        grad.addColorStop(0.55, 'rgba(255, 198, 92, 0.46)');
+        grad.addColorStop(1, 'rgba(255, 130, 10, 0.72)');
         ctx.fillStyle = grad;
         ctx.beginPath();
         ctx.arc(drop.x, drop.y, drop.radius, 0, Math.PI * 2);
         ctx.fill();
 
-        // Crisp rim + specular dot
-        ctx.strokeStyle = 'rgba(255, 165, 38, 0.55)';
+        // Crisp rim + specular highlight dot
+        ctx.strokeStyle = 'rgba(255, 165, 38, 0.58)';
         ctx.lineWidth = 0.8;
         ctx.stroke();
 
-        ctx.fillStyle = 'rgba(255, 255, 255, 0.92)';
+        ctx.fillStyle = 'rgba(255, 255, 255, 0.94)';
         ctx.beginPath();
         ctx.arc(
           drop.x - drop.radius * 0.34,
@@ -186,26 +584,39 @@ export const PrankOverlay: React.FC<PrankOverlayProps> = ({
         ctx.restore();
       }
 
-      if (aliveCount > 0) {
-        rafRef.current = window.requestAnimationFrame(tick);
+      if (aliveCount > 0 || sprayFlashRef.current) {
+        sprayRafRef.current = window.requestAnimationFrame(tick);
       } else {
-        rafRef.current = null;
+        sprayRafRef.current = null;
       }
     };
 
-    if (rafRef.current !== null) {
-      window.cancelAnimationFrame(rafRef.current);
+    if (sprayRafRef.current !== null) {
+      window.cancelAnimationFrame(sprayRafRef.current);
     }
-    rafRef.current = window.requestAnimationFrame(tick);
+    sprayRafRef.current = window.requestAnimationFrame(tick);
   }, []);
 
   const triggerPrankSpray = useCallback(async () => {
     if (triggeredRef.current) return;
     triggeredRef.current = true;
-    stopHoldLoop();
+    holdStartRef.current = null;
+    if (holdRafRef.current !== null) {
+      window.cancelAnimationFrame(holdRafRef.current);
+      holdRafRef.current = null;
+    }
+    hapticStepRef.current = 0;
+
+    // Snap peel tightly together, then spring recoil open
     setSpraying(true);
-    setSqueezeScale(0.84);
-    window.setTimeout(() => setSqueezeScale(1), 220);
+    setHoldProgress(1);
+    targetBendRef.current = 1.14;
+    bendVelRef.current = 4.2;
+
+    window.setTimeout(() => {
+      targetBendRef.current = 0;
+      setHoldProgress(0);
+    }, 150);
 
     maxBridge.hapticImpact('heavy');
     soundEngine.playOilSpray(1.0);
@@ -236,7 +647,7 @@ export const PrankOverlay: React.FC<PrankOverlayProps> = ({
         setSpraying(false);
       }, 900);
     }
-  }, [onPrankSent, sessionId, startDropletCanvasLoop, stopHoldLoop]);
+  }, [onPrankSent, sessionId, startDropletCanvasLoop]);
 
   const handlePointerDown = (e: React.PointerEvent<HTMLDivElement>) => {
     soundEngine.unlock();
@@ -246,7 +657,7 @@ export const PrankOverlay: React.FC<PrankOverlayProps> = ({
     activePointersRef.current.set(e.pointerId, { x: e.clientX, y: e.clientY });
 
     if (activePointersRef.current.size === 2) {
-      // Switch to pinch tracking
+      // Switch to two-finger pinch tracking
       if (holdRafRef.current !== null) {
         window.cancelAnimationFrame(holdRafRef.current);
         holdRafRef.current = null;
@@ -263,7 +674,8 @@ export const PrankOverlay: React.FC<PrankOverlayProps> = ({
         const elapsed = now - holdStartRef.current;
         const ratio = Math.min(1, elapsed / HOLD_DURATION_MS);
         setHoldProgress(ratio);
-        setSqueezeScale(1 - ratio * 0.14);
+        targetBendRef.current = ratio;
+        updateProgressiveHaptics(ratio);
 
         if (ratio >= 1) {
           void triggerPrankSpray();
@@ -287,7 +699,8 @@ export const PrankOverlay: React.FC<PrankOverlayProps> = ({
       const ratio = dist / startDist;
       const pinchProgress = Math.max(0, Math.min(1, Math.max(delta / 28, (1 - ratio) / 0.22)));
       setHoldProgress(pinchProgress);
-      setSqueezeScale(1 - pinchProgress * 0.16);
+      targetBendRef.current = pinchProgress;
+      updateProgressiveHaptics(pinchProgress);
 
       if (delta >= 24 || ratio <= 0.8) {
         void triggerPrankSpray();
@@ -326,12 +739,12 @@ export const PrankOverlay: React.FC<PrankOverlayProps> = ({
         alignItems: 'center',
         justifyContent: 'space-between',
         padding: '22px 22px 26px',
-        animation: 'prankOverlayIn 220ms var(--ease-spring) both',
+        animation: 'prankOverlayIn 300ms var(--ease-spring) both',
       }}
     >
-      {/* Full-screen 2D Canvas for 40 refractive oil droplets */}
+      {/* Full-screen 2D Canvas for directional 45-droplet oil spray cone */}
       <canvas
-        ref={canvasRef}
+        ref={sprayCanvasRef}
         style={{
           position: 'fixed',
           inset: 0,
@@ -384,8 +797,9 @@ export const PrankOverlay: React.FC<PrankOverlayProps> = ({
         </p>
       </div>
 
-      {/* Interactive Bent Peel + Radial Progress Ring */}
+      {/* Interactive Live-Bending Peel Canvas + Radial Progress Ring */}
       <div
+        ref={peelZoneRef}
         className="touch-none"
         onPointerDown={handlePointerDown}
         onPointerMove={handlePointerMove}
@@ -393,8 +807,8 @@ export const PrankOverlay: React.FC<PrankOverlayProps> = ({
         onPointerCancel={handlePointerUpOrCancel}
         style={{
           position: 'relative',
-          width: 260,
-          height: 260,
+          width: PEEL_CANVAS_SIZE,
+          height: PEEL_CANVAS_SIZE,
           display: 'flex',
           alignItems: 'center',
           justifyContent: 'center',
@@ -437,50 +851,16 @@ export const PrankOverlay: React.FC<PrankOverlayProps> = ({
           />
         </svg>
 
-        {/* Bent Peel Artwork */}
-        <div
+        {/* 60fps 2D Canvas dynamically bending tangerine peel strip */}
+        <canvas
+          ref={peelCanvasRef}
+          aria-label="Гибкая мандариновая корочка"
           style={{
-            width: 196,
-            height: 196,
-            transform: `scale(${squeezeScale.toFixed(3)})`,
-            transition: holdProgress > 0 ? 'none' : 'transform 220ms var(--ease-spring)',
-            display: 'flex',
-            alignItems: 'center',
-            justifyContent: 'center',
+            width: PEEL_CANVAS_SIZE,
+            height: PEEL_CANVAS_SIZE,
             pointerEvents: 'none',
           }}
-        >
-          {!brokenPeel ? (
-            <img
-              src={ASSET_URLS.peelBentPrank}
-              alt="Согнутая мандариновая корочка"
-              draggable={false}
-              onError={() => setBrokenPeel(true)}
-              style={{
-                width: '100%',
-                height: '100%',
-                objectFit: 'contain',
-                filter: 'drop-shadow(0 14px 24px rgba(24, 24, 27, 0.18))',
-              }}
-            />
-          ) : (
-            <svg width="176" height="176" viewBox="0 0 180 180" aria-hidden="true">
-              <path
-                d="M36 96C36 52 72 30 112 42C142 52 152 84 134 106C116 128 84 114 66 132C50 148 36 128 36 96Z"
-                fill="#FF7417"
-                stroke="#F5EFE4"
-                strokeWidth="7"
-              />
-              <path
-                d="M52 72C72 52 104 48 124 62"
-                stroke="rgba(255,255,255,0.45)"
-                strokeWidth="4"
-                strokeLinecap="round"
-                fill="none"
-              />
-            </svg>
-          )}
-        </div>
+        />
       </div>
 
       {/* Bottom status + Fallback close button */}
@@ -529,11 +909,11 @@ export const PrankOverlay: React.FC<PrankOverlayProps> = ({
         @keyframes prankOverlayIn {
           from {
             opacity: 0;
-            transform: translateY(10px);
+            transform: translateY(32px) scale(0.94);
           }
           to {
             opacity: 1;
-            transform: translateY(0);
+            transform: translateY(0) scale(1);
           }
         }
       `}</style>

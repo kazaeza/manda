@@ -297,7 +297,7 @@ export default function App() {
           />
         </div>
 
-        {/* Non-intrusive Toast Pill */}
+        {/* Non-intrusive Top Toast Pill (does not overlap bottom CTAs) */}
         {toastMessage && (
           <div
             role="status"
@@ -305,15 +305,15 @@ export default function App() {
             style={{
               position: 'fixed',
               left: '50%',
-              bottom: 'calc(var(--safe-bottom) + 22px)',
+              top: 'calc(var(--safe-top) + 10px)',
               transform: 'translateX(-50%)',
               zIndex: 90,
               maxWidth: 'calc(min(100vw, var(--phone-max-width)) - 32px)',
-              padding: '10px 18px',
+              padding: '8px 16px',
               borderRadius: 999,
               backgroundColor: 'rgba(24, 24, 27, 0.9)',
               color: '#FAF6EE',
-              fontSize: 13,
+              fontSize: 12.5,
               fontWeight: 600,
               boxShadow: '0 12px 28px rgba(24, 24, 27, 0.22)',
               whiteSpace: 'nowrap',

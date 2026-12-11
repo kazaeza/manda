@@ -49,6 +49,8 @@ export const PhaseShareSlices: React.FC<PhaseShareSlicesProps> = ({
       spriteIdx: idx % SLICE_SPRITES.length,
     })),
   );
+  const [entered, setEntered] = useState(false);
+  const [morphDone, setMorphDone] = useState(false);
   const [sharedAvatars, setSharedAvatars] = useState<number[]>([]);
   const [eatenInSession, setEatenInSession] = useState(0);
   const [droplets, setDroplets] = useState<Droplet[]>([]);
@@ -69,7 +71,22 @@ export const PhaseShareSlices: React.FC<PhaseShareSlicesProps> = ({
   const pendingGiftRef = useRef<{ link: string } | null>(null);
 
   useEffect(() => {
+    let raf2: number | null = null;
+    const raf1 = window.requestAnimationFrame(() => {
+      raf2 = window.requestAnimationFrame(() => {
+        setEntered(true);
+      });
+    });
+    const doneTimer = window.setTimeout(() => {
+      setMorphDone(true);
+    }, 760);
+
     return () => {
+      window.cancelAnimationFrame(raf1);
+      if (raf2 !== null) {
+        window.cancelAnimationFrame(raf2);
+      }
+      window.clearTimeout(doneTimer);
       for (const t of timersRef.current) {
         window.clearTimeout(t);
       }
@@ -218,6 +235,9 @@ export const PhaseShareSlices: React.FC<PhaseShareSlicesProps> = ({
           flexDirection: 'column',
           alignItems: 'center',
           gap: 12,
+          opacity: entered ? 1 : 0,
+          transform: entered ? 'translateY(0)' : 'translateY(-14px)',
+          transition: 'transform 320ms cubic-bezier(0.22, 1, 0.36, 1), opacity 280ms ease',
         }}
       >
         <h2
@@ -319,7 +339,16 @@ export const PhaseShareSlices: React.FC<PhaseShareSlicesProps> = ({
               const dragDx = isDraggingThis ? dragState.dx : 0;
               const dragDy = isDraggingThis ? dragState.dy : 0;
 
-              let animTransform = `translate(${(baseX + dragDx).toFixed(1)}px, ${(baseY + dragDy).toFixed(1)}px) rotate(${(angleDeg + 90) * 0.35}deg) scale(${isFrontShowcase ? 1.06 : 0.94})`;
+              // Phase 3 radial flower ring coordinates for seamless Phase 3 -> Phase 4 morph
+              const flowerAngleDeg = index * 36 - 90;
+              const flowerAngleRad = (flowerAngleDeg * Math.PI) / 180;
+              const flowerX = Math.cos(flowerAngleRad) * 44;
+              const flowerY = Math.sin(flowerAngleRad) * 44 * 0.82;
+              const flowerRot = index * 36;
+
+              let animTransform = !entered
+                ? `translate(${flowerX.toFixed(1)}px, ${flowerY.toFixed(1)}px) rotate(${flowerRot}deg) scale(0.94)`
+                : `translate(${(baseX + dragDx).toFixed(1)}px, ${(baseY + dragDy).toFixed(1)}px) rotate(${(angleDeg + 90) * 0.35}deg) scale(${isFrontShowcase ? 1.06 : 0.94})`;
               let animOpacity = 1;
 
               if (slice.status === 'eating') {
@@ -332,6 +361,11 @@ export const PhaseShareSlices: React.FC<PhaseShareSlicesProps> = ({
 
               const spriteSrc = SLICE_SPRITES[slice.spriteIdx];
               const isBroken = brokenAssets[spriteSrc];
+              const sliceTransition = isDraggingThis
+                ? 'none'
+                : !morphDone
+                  ? `transform 520ms cubic-bezier(0.22, 1, 0.36, 1) ${index * 18}ms, opacity 300ms ease`
+                  : 'transform 360ms var(--ease-spring), opacity 300ms ease';
 
               return (
                 <div
@@ -393,9 +427,7 @@ export const PhaseShareSlices: React.FC<PhaseShareSlicesProps> = ({
                     marginTop: -48,
                     transform: animTransform,
                     opacity: animOpacity,
-                    transition: isDraggingThis
-                      ? 'none'
-                      : 'transform 360ms var(--ease-spring), opacity 300ms ease',
+                    transition: sliceTransition,
                     zIndex: isDraggingThis ? 40 : isFrontShowcase ? 30 : Math.round(12 + Math.sin(angleRad) * 8),
                     cursor: 'grab',
                     touchAction: 'none',
@@ -465,17 +497,32 @@ export const PhaseShareSlices: React.FC<PhaseShareSlicesProps> = ({
           >
             <div
               style={{
-                width: 64,
-                height: 64,
-                borderRadius: 20,
-                backgroundColor: 'rgba(255, 107, 0, 0.12)',
+                width: 72,
+                height: 72,
+                borderRadius: 22,
+                backgroundColor: 'rgba(255, 107, 0, 0.1)',
                 display: 'flex',
                 alignItems: 'center',
                 justifyContent: 'center',
-                fontSize: 34,
+                padding: 8,
               }}
             >
-              🍊
+              {!brokenAssets[ASSET_URLS.gloss100] ? (
+                <img
+                  src={ASSET_URLS.gloss100}
+                  alt="Глянцевый мандарин"
+                  draggable={false}
+                  onError={() => markBroken(ASSET_URLS.gloss100)}
+                  style={{
+                    width: '100%',
+                    height: '100%',
+                    objectFit: 'contain',
+                    filter: 'drop-shadow(0 6px 10px rgba(255, 107, 0, 0.24))',
+                  }}
+                />
+              ) : (
+                <FallbackSegmentSvg index={0} />
+              )}
             </div>
             <div
               style={{
@@ -513,6 +560,9 @@ export const PhaseShareSlices: React.FC<PhaseShareSlicesProps> = ({
           flexDirection: 'column',
           alignItems: 'center',
           gap: 10,
+          opacity: entered ? 1 : 0,
+          transform: entered ? 'translateY(0)' : 'translateY(20px)',
+          transition: 'transform 360ms cubic-bezier(0.22, 1, 0.36, 1), opacity 300ms ease',
         }}
       >
         {slicesLeft > 0 ? (

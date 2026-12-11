@@ -37,6 +37,9 @@ import type { AlbedoMode, PhaseAlbedoProps } from '../types/game';
 const OFFSCREEN_SIZE = 512;
 const SHEEN_DURATION_MS = 420;
 const COMPLETE_DELAY_MS = 1300;
+const CELEBRATION_EXIT_LEAD_MS = 320;
+const SKIP_EXIT_DURATION_MS = 300;
+const FIBER_FADE_IN_MS = 280;
 const CLIMAX_ZOOM_SCALE = 1.18;
 
 function computeCleanlinessPercent(pluckedCount: number): number {
@@ -118,6 +121,8 @@ export const PhaseAlbedo: React.FC<PhaseAlbedoProps> = ({ onAlbedoComplete }) =>
   const [pluckedCount, setPluckedCount] = useState(0);
   const [elapsedMs, setElapsedMs] = useState(0);
   const [isComplete, setIsComplete] = useState(false);
+  const [entered, setEntered] = useState(false);
+  const [exiting, setExiting] = useState(false);
 
   const stageRef = useRef<HTMLDivElement | null>(null);
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
@@ -131,6 +136,9 @@ export const PhaseAlbedo: React.FC<PhaseAlbedoProps> = ({ onAlbedoComplete }) =>
   onCompleteRef.current = onAlbedoComplete;
 
   const completedGuardRef = useRef(false);
+  const exitingRef = useRef(false);
+  const exitStartMsRef = useRef<number | null>(null);
+  const exitTimerRef = useRef<number | null>(null);
   const completionTimerRef = useRef<number | null>(null);
   const startTimeRef = useRef<number>(Date.now());
 
@@ -211,18 +219,36 @@ export const PhaseAlbedo: React.FC<PhaseAlbedoProps> = ({ onAlbedoComplete }) =>
   const showSkipValve = cleanliness >= 70 && !isComplete;
   const isHighCleanliness = cleanliness >= 90;
 
-  // Timer tick (250ms interval, freezes once complete)
+  // Trigger choreographed HUD entrance after initial alignment-locked paint
   useEffect(() => {
-    if (isComplete) return;
+    let raf1 = 0;
+    let raf2 = 0;
+    raf1 = window.requestAnimationFrame(() => {
+      raf2 = window.requestAnimationFrame(() => {
+        setEntered(true);
+      });
+    });
+    return () => {
+      window.cancelAnimationFrame(raf1);
+      window.cancelAnimationFrame(raf2);
+    };
+  }, []);
+
+  // Timer tick (250ms interval, freezes once complete or exiting)
+  useEffect(() => {
+    if (isComplete || exiting) return;
     const id = window.setInterval(() => {
       setElapsedMs(Date.now() - startTimeRef.current);
     }, 250);
     return () => window.clearInterval(id);
-  }, [isComplete]);
+  }, [exiting, isComplete]);
 
-  // Clean up completion timer on unmount
+  // Clean up choreography timers on unmount
   useEffect(() => {
     return () => {
+      if (exitTimerRef.current !== null) {
+        window.clearTimeout(exitTimerRef.current);
+      }
       if (completionTimerRef.current !== null) {
         window.clearTimeout(completionTimerRef.current);
       }
@@ -361,6 +387,18 @@ export const PhaseAlbedo: React.FC<PhaseAlbedoProps> = ({ onAlbedoComplete }) =>
         hapticNotification('success');
         soundEngine.playGlossDing();
 
+        if (exitTimerRef.current !== null) {
+          window.clearTimeout(exitTimerRef.current);
+        }
+        exitTimerRef.current = window.setTimeout(() => {
+          exitingRef.current = true;
+          exitStartMsRef.current = performance.now();
+          setExiting(true);
+        }, Math.max(0, COMPLETE_DELAY_MS - CELEBRATION_EXIT_LEAD_MS));
+
+        if (completionTimerRef.current !== null) {
+          window.clearTimeout(completionTimerRef.current);
+        }
         completionTimerRef.current = window.setTimeout(() => {
           triggerComplete(true, false);
         }, COMPLETE_DELAY_MS);
@@ -428,8 +466,18 @@ export const PhaseAlbedo: React.FC<PhaseAlbedoProps> = ({ onAlbedoComplete }) =>
 
     let rafId = 0;
     let lastMs = performance.now();
+    let entranceStartMs: number | null = null;
 
     const renderFrame = (nowMs: number) => {
+      if (entranceStartMs === null) {
+        entranceStartMs = nowMs;
+      }
+      const entranceP = Math.min(1, Math.max(0, (nowMs - entranceStartMs) / FIBER_FADE_IN_MS));
+      const fiberEntranceAlpha = 1 - (1 - entranceP) * (1 - entranceP);
+      const wispExitAlpha =
+        exitStartMsRef.current !== null
+          ? Math.max(0, 1 - Math.max(0, nowMs - exitStartMsRef.current) / 220)
+          : 1;
       const dtSec = Math.min((nowMs - lastMs) / 1000, 0.033);
       lastMs = nowMs;
 
@@ -564,14 +612,30 @@ export const PhaseAlbedo: React.FC<PhaseAlbedoProps> = ({ onAlbedoComplete }) =>
       }
 
       // --- LAYER 3A: Ceramic table resting wisps below-right ---
-      drawTableWisps(ctx, wispsRef.current, cx, cy, fruitRadius);
+      const wispAlphaMult = fiberEntranceAlpha * wispExitAlpha;
+      if (wispAlphaMult > 0.01) {
+        const wisps = wispsRef.current;
+        const savedWispAlphas = wisps.map((w) => w.alpha);
+        for (let i = 0; i < wisps.length; i++) {
+          wisps[i].alpha = savedWispAlphas[i] * wispAlphaMult;
+        }
+        drawTableWisps(ctx, wisps, cx, cy, fruitRadius);
+        for (let i = 0; i < wisps.length; i++) {
+          wisps[i].alpha = savedWispAlphas[i];
+        }
+      }
 
-      // --- LAYER 3B: 14 Verlet pith fibers ---
-      const highlightLast = pluckedCountRef.current === FIBER_COUNT - 1;
-      for (let i = 0; i < fibers.length; i++) {
-        const fiber = fibers[i];
-        if (fiber.state === 'gone') continue;
-        drawPithFiber(ctx, fiber, highlightLast && fiber.state === 'attached');
+      // --- LAYER 3B: 14 Verlet pith fibers (softly fade in 0 -> 1 over 280ms) ---
+      if (fiberEntranceAlpha > 0.01) {
+        const highlightLast = pluckedCountRef.current === FIBER_COUNT - 1;
+        for (let i = 0; i < fibers.length; i++) {
+          const fiber = fibers[i];
+          if (fiber.state === 'gone') continue;
+          const savedAlpha = fiber.alpha;
+          fiber.alpha = savedAlpha * fiberEntranceAlpha;
+          drawPithFiber(ctx, fiber, highlightLast && fiber.state === 'attached');
+          fiber.alpha = savedAlpha;
+        }
       }
 
       // --- 100% Gloss Finale: 420ms diagonal specular highlight sheen ---
@@ -692,7 +756,11 @@ export const PhaseAlbedo: React.FC<PhaseAlbedoProps> = ({ onAlbedoComplete }) =>
       // Synchronous audio unlock on first user gesture (iOS Safari / MAX WebView)
       soundEngine.unlock();
 
-      if (completedGuardRef.current || pluckedCountRef.current >= FIBER_COUNT) {
+      if (
+        completedGuardRef.current ||
+        exitingRef.current ||
+        pluckedCountRef.current >= FIBER_COUNT
+      ) {
         return;
       }
 
@@ -742,6 +810,7 @@ export const PhaseAlbedo: React.FC<PhaseAlbedoProps> = ({ onAlbedoComplete }) =>
 
   const handlePointerMove = useCallback(
     (e: React.PointerEvent<HTMLCanvasElement>) => {
+      if (exitingRef.current || completedGuardRef.current) return;
       const drag = dragRef.current;
       if (drag.pointerId !== e.pointerId || drag.fiberId === null) return;
 
@@ -837,10 +906,35 @@ export const PhaseAlbedo: React.FC<PhaseAlbedoProps> = ({ onAlbedoComplete }) =>
   );
 
   const handleSkipToSlices = useCallback(() => {
+    if (completedGuardRef.current || exitingRef.current || isComplete) return;
     soundEngine.unlock();
     hapticImpact('light');
-    triggerComplete(false, true);
-  }, [triggerComplete]);
+
+    exitingRef.current = true;
+    exitStartMsRef.current = performance.now();
+    setExiting(true);
+
+    // Cancel any active drag and recenter camera cleanly if zoomed at 96%
+    dragRef.current.pointerId = null;
+    dragRef.current.fiberId = null;
+    dragRef.current.stretchPx = 0;
+    cameraRef.current.targetScale = 1;
+    cameraRef.current.targetOffsetX = 0;
+    cameraRef.current.targetOffsetY = 0;
+
+    if (exitTimerRef.current !== null) {
+      window.clearTimeout(exitTimerRef.current);
+      exitTimerRef.current = null;
+    }
+    if (completionTimerRef.current !== null) {
+      window.clearTimeout(completionTimerRef.current);
+      completionTimerRef.current = null;
+    }
+
+    completionTimerRef.current = window.setTimeout(() => {
+      triggerComplete(false, true);
+    }, SKIP_EXIT_DURATION_MS);
+  }, [isComplete, triggerComplete]);
 
   return (
     <section
@@ -866,6 +960,17 @@ export const PhaseAlbedo: React.FC<PhaseAlbedoProps> = ({ onAlbedoComplete }) =>
           flexShrink: 0,
           userSelect: 'none',
           WebkitUserSelect: 'none',
+          opacity: exiting ? 0 : entered ? 1 : 0,
+          transform: exiting
+            ? 'translateY(-28px)'
+            : entered
+              ? 'translateY(0)'
+              : 'translateY(-24px)',
+          transition: exiting
+            ? 'transform 300ms cubic-bezier(0.22, 1, 0.36, 1), opacity 260ms ease'
+            : 'transform 340ms cubic-bezier(0.22, 1, 0.36, 1), opacity 340ms cubic-bezier(0.22, 1, 0.36, 1)',
+          pointerEvents: exiting ? 'none' : 'auto',
+          willChange: 'transform, opacity',
         }}
       >
         {/* Top 1px millimeter ruler SVG (ticks descending) */}
@@ -1109,7 +1214,11 @@ export const PhaseAlbedo: React.FC<PhaseAlbedoProps> = ({ onAlbedoComplete }) =>
             display: 'block',
             width: '100%',
             height: '100%',
-            cursor: isComplete ? 'default' : 'grab',
+            cursor: isComplete || exiting ? 'default' : 'grab',
+            transform: exiting ? 'scale(1.03)' : 'scale(1)',
+            transformOrigin: '50% 48%',
+            transition: 'transform 300ms cubic-bezier(0.22, 1, 0.36, 1)',
+            willChange: 'transform',
           }}
         />
 
@@ -1125,6 +1234,8 @@ export const PhaseAlbedo: React.FC<PhaseAlbedoProps> = ({ onAlbedoComplete }) =>
                 height: '100%',
                 pointerEvents: 'none',
                 overflow: 'visible',
+                opacity: exiting ? 0 : 1,
+                transition: 'opacity 180ms ease',
               }}
             >
               <g ref={loupeGroupRef} style={{ visibility: 'hidden' }}>
@@ -1185,8 +1296,10 @@ export const PhaseAlbedo: React.FC<PhaseAlbedoProps> = ({ onAlbedoComplete }) =>
                 letterSpacing: '0.06em',
                 color: 'var(--ink-primary, #18181B)',
                 whiteSpace: 'nowrap',
-                willChange: 'transform',
+                willChange: 'transform, opacity',
                 visibility: 'hidden',
+                opacity: exiting ? 0 : 1,
+                transition: 'opacity 180ms ease',
               }}
             >
               ОСТАЛАСЬ ОДНА!
@@ -1208,6 +1321,12 @@ export const PhaseAlbedo: React.FC<PhaseAlbedoProps> = ({ onAlbedoComplete }) =>
               justifyContent: 'flex-end',
               paddingBottom: 20,
               pointerEvents: 'none',
+              opacity: exiting ? 0 : 1,
+              transform: exiting
+                ? 'translateY(14px) scale(0.96)'
+                : 'translateY(0) scale(1)',
+              transition:
+                'opacity 260ms ease, transform 280ms cubic-bezier(0.22, 1, 0.36, 1)',
             }}
           >
             <div
@@ -1268,6 +1387,17 @@ export const PhaseAlbedo: React.FC<PhaseAlbedoProps> = ({ onAlbedoComplete }) =>
           flexDirection: 'column',
           alignItems: 'center',
           gap: 12,
+          opacity: exiting ? 0 : entered ? 1 : 0,
+          transform: exiting
+            ? 'translateY(24px)'
+            : entered
+              ? 'translateY(0)'
+              : 'translateY(16px)',
+          transition: exiting
+            ? 'transform 300ms cubic-bezier(0.22, 1, 0.36, 1), opacity 260ms ease'
+            : 'transform 340ms cubic-bezier(0.22, 1, 0.36, 1), opacity 340ms cubic-bezier(0.22, 1, 0.36, 1)',
+          pointerEvents: exiting ? 'none' : 'auto',
+          willChange: 'transform, opacity',
         }}
       >
         <p

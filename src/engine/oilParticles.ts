@@ -3,13 +3,13 @@
  *
  * Spec:
  * - Hard cap: 60 active particles for rock-solid 60fps on mobile WebViews.
- * - Emit 8-12 micro-droplets every 70ms when drag speed > 220 px/s.
+ * - Emit 8-12 micro-droplets every 70ms when drag speed > 240 px/s.
  * - 30% stick to the glass screen as tiny refractive translucent lenses
  *   with a crisp white micro-highlight, fading out over 2.8s.
  */
 
 export const MAX_OIL_PARTICLES = 60;
-export const OIL_SPEED_THRESHOLD_PX_S = 220;
+export const OIL_SPEED_THRESHOLD_PX_S = 240;
 export const OIL_EMIT_INTERVAL_MS = 70;
 export const GLASS_DROPLET_FADE_SEC = 2.8;
 
