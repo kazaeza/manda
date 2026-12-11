@@ -25,6 +25,11 @@ export const ASSET_URLS = {
   sliceGolden: './assets/slice_golden.webp',
   peelBentPrank: './assets/peel_bent_prank.webp',
   paperGrainTile: './assets/paper_grain_tile.webp',
+  bgNewYearTable: './assets/bg_newyear_table.webp',
+  seedCommon: './assets/seed_common.webp',
+  seedSilver: './assets/seed_silver.webp',
+  seedGold: './assets/seed_gold.webp',
+  seedLegendary: './assets/seed_legendary.webp',
 } as const;
 
 export function getStageMetrics(

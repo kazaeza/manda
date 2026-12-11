@@ -37,6 +37,15 @@ const INITIAL_STATS: UserStats = {
   surgeonsCount: 0,
 };
 
+const BOKEH_MOTES = [
+  { left: '8%', top: '12%', size: 18, dur: '6.8s', delay: '0s', dx: '8px', dy: '-14px' },
+  { left: '84%', top: '15%', size: 22, dur: '7.6s', delay: '-2.1s', dx: '-10px', dy: '-12px' },
+  { left: '14%', top: '76%', size: 16, dur: '8.2s', delay: '-1.2s', dx: '10px', dy: '-16px' },
+  { left: '86%', top: '72%', size: 24, dur: '7.1s', delay: '-3.4s', dx: '-8px', dy: '-14px' },
+  { left: '91%', top: '42%', size: 14, dur: '6.4s', delay: '-0.8s', dx: '-6px', dy: '-10px' },
+  { left: '6%', top: '46%', size: 15, dur: '7.9s', delay: '-4.0s', dx: '7px', dy: '-12px' },
+] as const;
+
 export default function App() {
   const initialRoute = resolveStartRoute(maxBridge.getStartParam());
 
@@ -49,6 +58,12 @@ export default function App() {
   const [cycleKey, setCycleKey] = useState(0);
   const [completingSession, setCompletingSession] = useState(false);
   const [toastMessage, setToastMessage] = useState<string | null>(null);
+  const [tableBgBroken, setTableBgBroken] = useState(false);
+
+  const tableBgHref =
+    typeof document !== 'undefined'
+      ? new URL(ASSET_URLS.bgNewYearTable, document.baseURI).href
+      : ASSET_URLS.bgNewYearTable;
 
   const userName = maxBridge.getUserName();
   const peelResultRef = useRef<{ idealSpiral: boolean; durationMs: number }>({
@@ -199,11 +214,8 @@ export default function App() {
   );
 
   const handleClaimTicket = useCallback(() => {
-    if (sessionResult?.hasGoldenSlice) {
-      showToast('Золотая долька добавлена! +1 билет в розыгрыш');
-    }
     setPhase('SHARE_SLICES');
-  }, [sessionResult, showToast]);
+  }, []);
 
   const handleDemoInboundSlice = useCallback(() => {
     setPrankOpen(false);
@@ -224,6 +236,36 @@ export default function App() {
         data-theme={phase === 'PLUCKING_ALBEDO' ? 'ceramic' : 'paper'}
         onPointerDownCapture={unlockAudioSync}
       >
+        {/* Full-bleed New Year Linen Tablecloth + Luminous Center Veil + Golden Bokeh */}
+        <div className="festive-backdrop" aria-hidden="true">
+          {!tableBgBroken && (
+            <img
+              src={tableBgHref}
+              alt=""
+              draggable={false}
+              className="festive-backdrop-img"
+              onError={() => setTableBgBroken(true)}
+            />
+          )}
+          <div className="festive-backdrop-veil" />
+          {BOKEH_MOTES.map((mote, i) => (
+            <span
+              key={i}
+              className="festive-bokeh-mote"
+              style={{
+                left: mote.left,
+                top: mote.top,
+                width: mote.size,
+                height: mote.size,
+                ['--bokeh-dur' as string]: mote.dur,
+                ['--bokeh-delay' as string]: mote.delay,
+                ['--bokeh-dx' as string]: mote.dx,
+                ['--bokeh-dy' as string]: mote.dy,
+              }}
+            />
+          ))}
+        </div>
+
         <TopChrome
           phase={phase}
           prankOpen={prankOpen}

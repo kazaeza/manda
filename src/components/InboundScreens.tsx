@@ -3,7 +3,67 @@ import { apiClient } from '../api/apiClient';
 import { soundEngine } from '../audio/soundEngine';
 import * as maxBridge from '../bridge/maxBridge';
 import { ASSET_URLS } from '../engine/sceneLayout';
-import type { GiftClaimResponse, InboundScreensProps } from '../types/game';
+import type {
+  GiftClaimResponse,
+  InboundScreensProps,
+  SeedRarity,
+} from '../types/game';
+
+interface LuckySeedReveal {
+  rarity: Exclude<SeedRarity, 'none'>;
+  label: string;
+  bonusTickets: number;
+  assetUrl: string;
+  accent: string;
+  bg: string;
+  border: string;
+}
+
+function rollInboundLuckySeed(): LuckySeedReveal {
+  const r = Math.random();
+  if (r < 0.45) {
+    return {
+      rarity: 'common',
+      label: 'Обычная косточка',
+      bonusTickets: 0,
+      assetUrl: ASSET_URLS.seedCommon,
+      accent: '#785A3C',
+      bg: 'rgba(120, 90, 60, 0.1)',
+      border: 'rgba(120, 90, 60, 0.25)',
+    };
+  }
+  if (r < 0.75) {
+    return {
+      rarity: 'silver',
+      label: 'Серебряная косточка! +1 билет',
+      bonusTickets: 1,
+      assetUrl: ASSET_URLS.seedSilver,
+      accent: '#475569',
+      bg: 'rgba(148, 163, 184, 0.18)',
+      border: 'rgba(100, 116, 139, 0.35)',
+    };
+  }
+  if (r < 0.95) {
+    return {
+      rarity: 'gold',
+      label: 'Золотая косточка! +2 билета ✨',
+      bonusTickets: 2,
+      assetUrl: ASSET_URLS.seedGold,
+      accent: '#B45309',
+      bg: 'rgba(255, 196, 61, 0.22)',
+      border: 'rgba(245, 158, 11, 0.48)',
+    };
+  }
+  return {
+    rarity: 'legendary',
+    label: 'ЛЕГЕНДАРНАЯ КОСТОЧКА! +5 билетов 🌟',
+    bonusTickets: 5,
+    assetUrl: ASSET_URLS.seedLegendary,
+    accent: '#9A3412',
+    bg: 'rgba(255, 138, 0, 0.22)',
+    border: 'rgba(255, 107, 0, 0.5)',
+  };
+}
 
 interface GlassDrop {
   x: number;
@@ -34,6 +94,8 @@ export const InboundScreens: React.FC<InboundScreensProps> = ({
   const [sliceEatenAnim, setSliceEatenAnim] = useState(false);
   const [biteDrops, setBiteDrops] = useState<BiteJuiceDrop[]>([]);
   const [brokenSlice, setBrokenSlice] = useState(false);
+  const [luckySeed, setLuckySeed] = useState<LuckySeedReveal | null>(null);
+  const [brokenSeed, setBrokenSeed] = useState(false);
 
   // Prank mode state
   const [prankSplashed, setPrankSplashed] = useState(false);
@@ -54,6 +116,8 @@ export const InboundScreens: React.FC<InboundScreensProps> = ({
     setClaimResult(null);
     setSliceEatenAnim(false);
     setBiteDrops([]);
+    setLuckySeed(null);
+    setBrokenSeed(false);
     setPrankSplashed(false);
     setPrankClaimReward(null);
     audioReplayedOnTouchRef.current = false;
@@ -212,10 +276,31 @@ export const InboundScreens: React.FC<InboundScreensProps> = ({
       setClaimResult(res);
 
       if (res.ok) {
+        const revealed = rollInboundLuckySeed();
+        setLuckySeed(revealed);
         setSliceEatenAnim(true);
         maxBridge.hapticImpact('medium');
         soundEngine.playBiteJuicy();
-        onStatsUpdated(res.stats);
+        if (revealed.rarity === 'gold' || revealed.rarity === 'legendary') {
+          soundEngine.playGlossDing();
+        } else if (revealed.rarity === 'silver') {
+          soundEngine.playTicketChime();
+        }
+
+        if (revealed.bonusTickets > 0) {
+          const updated = await apiClient
+            .awardBonusTickets(revealed.bonusTickets)
+            .catch(() => null);
+          onStatsUpdated(
+            updated ?? {
+              ...res.stats,
+              ticketsTotal: res.stats.ticketsTotal + revealed.bonusTickets,
+            },
+          );
+        } else {
+          onStatsUpdated(res.stats);
+        }
+
         setBiteDrops([
           { id: 1, dx: -44, dy: -22, size: 9 },
           { id: 2, dx: 48, dy: -16, size: 8 },
@@ -365,20 +450,72 @@ export const InboundScreens: React.FC<InboundScreensProps> = ({
                 animation: 'inboundRewardIn 360ms var(--ease-spring) both',
               }}
             >
+              {luckySeed && (
+                <div
+                  style={{
+                    width: 68,
+                    height: 68,
+                    borderRadius: '50%',
+                    backgroundColor: '#FFFFFF',
+                    border: `2px solid ${luckySeed.border}`,
+                    boxShadow: '0 10px 24px rgba(24, 24, 27, 0.14)',
+                    display: 'flex',
+                    alignItems: 'center',
+                    justifyContent: 'center',
+                    padding: 10,
+                  }}
+                >
+                  {!brokenSeed ? (
+                    <img
+                      src={luckySeed.assetUrl}
+                      alt={luckySeed.label}
+                      draggable={false}
+                      onError={() => setBrokenSeed(true)}
+                      style={{
+                        width: '100%',
+                        height: '100%',
+                        objectFit: 'contain',
+                      }}
+                    />
+                  ) : (
+                    <svg width="36" height="36" viewBox="0 0 32 32" aria-hidden="true">
+                      <path
+                        d="M16 4C20 10 24 15.5 24 20.5C24 25 20.4 28 16 28C11.6 28 8 25 8 20.5C8 15.5 12 10 16 4Z"
+                        fill={luckySeed.accent}
+                      />
+                    </svg>
+                  )}
+                </div>
+              )}
+              {luckySeed && (
+                <div
+                  style={{
+                    padding: '6px 14px',
+                    borderRadius: 999,
+                    backgroundColor: luckySeed.bg,
+                    border: `1px solid ${luckySeed.border}`,
+                    color: luckySeed.accent,
+                    fontSize: 13.5,
+                    fontWeight: 800,
+                  }}
+                >
+                  Внутри: {luckySeed.label}
+                </div>
+              )}
               <div
                 style={{
-                  padding: '10px 18px',
+                  padding: '8px 16px',
                   borderRadius: 999,
                   backgroundColor: 'rgba(31, 110, 67, 0.12)',
                   border: '1px solid rgba(31, 110, 67, 0.28)',
                   color: 'var(--leaf-green)',
-                  fontSize: 16,
+                  fontSize: 14,
                   fontWeight: 800,
                 }}
               >
                 {claimResult?.reward || '+1 попытка и +1 билет'}
               </div>
-              <div style={{ fontSize: 14, fontWeight: 600, color: 'var(--ink-muted)' }}>
+              <div style={{ fontSize: 13, fontWeight: 600, color: 'var(--ink-muted)' }}>
                 Хрум! Бонус начислен тебе и другу
               </div>
             </div>

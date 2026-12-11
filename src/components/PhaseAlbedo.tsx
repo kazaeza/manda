@@ -41,6 +41,29 @@ const CELEBRATION_EXIT_LEAD_MS = 320;
 const SKIP_EXIT_DURATION_MS = 300;
 const FIBER_FADE_IN_MS = 280;
 const CLIMAX_ZOOM_SCALE = 1.18;
+const HINT_CYCLE_MS = 1400;
+const HINT_FADE_MS = 260;
+
+function easeInOutCubic(t: number): number {
+  const c = t < 0 ? 0 : t > 1 ? 1 : t;
+  return c < 0.5 ? 4 * c * c * c : 1 - Math.pow(-2 * c + 2, 3) / 2;
+}
+
+function evalQuadraticBezier(
+  p0x: number,
+  p0y: number,
+  p1x: number,
+  p1y: number,
+  p2x: number,
+  p2y: number,
+  t: number,
+): { x: number; y: number } {
+  const inv = 1 - t;
+  return {
+    x: inv * inv * p0x + 2 * inv * t * p1x + t * t * p2x,
+    y: inv * inv * p0y + 2 * inv * t * p1y + t * t * p2y,
+  };
+}
 
 function computeCleanlinessPercent(pluckedCount: number): number {
   if (pluckedCount <= 0) return 0;
@@ -123,11 +146,22 @@ export const PhaseAlbedo: React.FC<PhaseAlbedoProps> = ({ onAlbedoComplete }) =>
   const [isComplete, setIsComplete] = useState(false);
   const [entered, setEntered] = useState(false);
   const [exiting, setExiting] = useState(false);
+  const [isDraggingFiber, setIsDraggingFiber] = useState(false);
+  const [hintDismissed, setHintDismissed] = useState(false);
 
   const stageRef = useRef<HTMLDivElement | null>(null);
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
   const loupeGroupRef = useRef<SVGGElement | null>(null);
   const loupeBadgeRef = useRef<HTMLDivElement | null>(null);
+  const hintGlowPathRef = useRef<SVGPathElement | null>(null);
+  const hintArrowPathRef = useRef<SVGPathElement | null>(null);
+  const hintArrowHeadRef = useRef<SVGPathElement | null>(null);
+  const hintAnchorRingRef = useRef<SVGCircleElement | null>(null);
+  const hintRippleRef = useRef<SVGCircleElement | null>(null);
+  const hintFingerGroupRef = useRef<SVGGElement | null>(null);
+  const hintPillRef = useRef<HTMLDivElement | null>(null);
+  const hintStartMsRef = useRef<number | null>(null);
+  const hintDismissedRef = useRef(false);
 
   const modeRef = useRef<AlbedoMode>(mode);
   modeRef.current = mode;
@@ -218,6 +252,19 @@ export const PhaseAlbedo: React.FC<PhaseAlbedoProps> = ({ onAlbedoComplete }) =>
   const isClimax = pluckedCount === FIBER_COUNT - 1 && !isComplete;
   const showSkipValve = cleanliness >= 70 && !isComplete;
   const isHighCleanliness = cleanliness >= 90;
+  const showOnboardingCue =
+    pluckedCount === 0 && !isDraggingFiber && !isComplete && !exiting;
+
+  // Fade out and permanently unmount Phase 2 onboarding overlay after first pluck
+  useEffect(() => {
+    if (pluckedCount >= 1 && !hintDismissedRef.current) {
+      hintDismissedRef.current = true;
+      const timer = window.setTimeout(() => {
+        setHintDismissed(true);
+      }, HINT_FADE_MS + 40);
+      return () => window.clearTimeout(timer);
+    }
+  }, [pluckedCount]);
 
   // Trigger choreographed HUD entrance after initial alignment-locked paint
   useEffect(() => {
@@ -712,6 +759,166 @@ export const PhaseAlbedo: React.FC<PhaseAlbedoProps> = ({ onAlbedoComplete }) =>
         ctx.restore();
       }
 
+      // --- Sync Phase 2 onboarding ghost-pull overlay (pluckedCount === 0, zero re-renders) ---
+      if (!hintDismissedRef.current && pluckedCountRef.current === 0) {
+        const primaryFiber =
+          fibers.find((f) => f.id === 1 && f.state === 'attached') ??
+          fibers.find((f) => f.state === 'attached');
+
+        if (primaryFiber) {
+          const belly = primaryFiber.nodes[3] ?? primaryFiber.nodes[0];
+          const tip = primaryFiber.nodes[primaryFiber.nodes.length - 1];
+          const startW = {
+            x: (belly.x + tip.x) * 0.5,
+            y: (belly.y + tip.y) * 0.5,
+          };
+
+          const rx = tip.x - cx;
+          const ry = tip.y - cy;
+          const rLen = Math.hypot(rx, ry) || 1;
+          const ux = rx / rLen;
+          const uy = ry / rLen;
+
+          const outReach = Math.min(54, Math.max(40, fruitRadius * 0.44));
+          const endW = {
+            x: cx + ux * (fruitRadius + outReach),
+            y: cy + uy * (fruitRadius + outReach),
+          };
+
+          const px = -uy;
+          const py = ux;
+          const bend = primaryFiber.curveDir * 11;
+          const ctrlW = {
+            x: (startW.x + endW.x) * 0.5 + px * bend,
+            y: (startW.y + endW.y) * 0.5 + py * bend,
+          };
+
+          const s0 = {
+            x: (startW.x + cam.offsetX - cx) * cam.scale + cx,
+            y: (startW.y + cam.offsetY - cy) * cam.scale + cy,
+          };
+          const s1 = {
+            x: (ctrlW.x + cam.offsetX - cx) * cam.scale + cx,
+            y: (ctrlW.y + cam.offsetY - cy) * cam.scale + cy,
+          };
+          const s2 = {
+            x: (endW.x + cam.offsetX - cx) * cam.scale + cx,
+            y: (endW.y + cam.offsetY - cy) * cam.scale + cy,
+          };
+
+          const curvePath = `M ${s0.x.toFixed(1)} ${s0.y.toFixed(1)} Q ${s1.x.toFixed(1)} ${s1.y.toFixed(1)} ${s2.x.toFixed(1)} ${s2.y.toFixed(1)}`;
+          if (hintGlowPathRef.current) {
+            hintGlowPathRef.current.setAttribute('d', curvePath);
+          }
+          if (hintArrowPathRef.current) {
+            hintArrowPathRef.current.setAttribute('d', curvePath);
+            const dashOffset = -((nowMs * 0.026) % 22);
+            hintArrowPathRef.current.setAttribute(
+              'stroke-dashoffset',
+              dashOffset.toFixed(1),
+            );
+          }
+
+          if (hintArrowHeadRef.current) {
+            const tx = s2.x - s1.x;
+            const ty = s2.y - s1.y;
+            const tLen = Math.hypot(tx, ty) || 1;
+            const tux = tx / tLen;
+            const tuy = ty / tLen;
+            const headLen = 9;
+            const headHalfW = 5.5;
+            const blx = s2.x - tux * headLen - tuy * headHalfW;
+            const bly = s2.y - tuy * headLen + tux * headHalfW;
+            const brx = s2.x - tux * headLen + tuy * headHalfW;
+            const bry = s2.y - tuy * headLen - tux * headHalfW;
+            hintArrowHeadRef.current.setAttribute(
+              'd',
+              `M ${blx.toFixed(1)} ${bly.toFixed(1)} L ${s2.x.toFixed(1)} ${s2.y.toFixed(1)} L ${brx.toFixed(1)} ${bry.toFixed(1)}`,
+            );
+          }
+
+          if (hintStartMsRef.current === null) {
+            hintStartMsRef.current = nowMs;
+          }
+          const cycleU =
+            ((nowMs - hintStartMsRef.current) % HINT_CYCLE_MS) / HINT_CYCLE_MS;
+
+          if (hintAnchorRingRef.current) {
+            hintAnchorRingRef.current.setAttribute('cx', s0.x.toFixed(1));
+            hintAnchorRingRef.current.setAttribute('cy', s0.y.toFixed(1));
+            const anchorOpacity = 0.45 + 0.25 * Math.sin(cycleU * Math.PI * 2);
+            hintAnchorRingRef.current.setAttribute(
+              'opacity',
+              anchorOpacity.toFixed(2),
+            );
+          }
+
+          if (hintRippleRef.current) {
+            hintRippleRef.current.setAttribute('cx', s0.x.toFixed(1));
+            hintRippleRef.current.setAttribute('cy', s0.y.toFixed(1));
+            if (cycleU < 0.36) {
+              const rp = cycleU / 0.36;
+              hintRippleRef.current.setAttribute('r', (9 + rp * 19).toFixed(1));
+              hintRippleRef.current.setAttribute(
+                'opacity',
+                (0.75 * (1 - rp)).toFixed(2),
+              );
+            } else {
+              hintRippleRef.current.setAttribute('opacity', '0');
+            }
+          }
+
+          if (hintFingerGroupRef.current) {
+            const glideT =
+              cycleU < 0.16
+                ? 0
+                : cycleU > 0.84
+                  ? 1
+                  : easeInOutCubic((cycleU - 0.16) / 0.68);
+            const fingerOpacity =
+              cycleU < 0.1
+                ? cycleU / 0.1
+                : cycleU > 0.82
+                  ? Math.max(0, 1 - (cycleU - 0.82) / 0.18)
+                  : 1;
+            const fingerScale =
+              cycleU < 0.16 ? 1.08 - 0.12 * (cycleU / 0.16) : 0.96;
+            const fPos = evalQuadraticBezier(
+              s0.x,
+              s0.y,
+              s1.x,
+              s1.y,
+              s2.x,
+              s2.y,
+              glideT,
+            );
+            hintFingerGroupRef.current.setAttribute(
+              'transform',
+              `translate(${fPos.x.toFixed(1)}, ${fPos.y.toFixed(1)}) scale(${fingerScale.toFixed(3)})`,
+            );
+            hintFingerGroupRef.current.setAttribute(
+              'opacity',
+              fingerOpacity.toFixed(2),
+            );
+          }
+
+          if (hintPillRef.current) {
+            const pillW = hintPillRef.current.offsetWidth || 200;
+            const pillH = hintPillRef.current.offsetHeight || 30;
+            const pillX = Math.max(
+              10,
+              Math.min(s2.x - pillW - 18, m.width - pillW - 10),
+            );
+            const pillY = Math.max(
+              8,
+              Math.min(s2.y - 8, cy - fruitRadius - pillH - 14),
+            );
+            hintPillRef.current.style.transform = `translate3d(${pillX.toFixed(1)}px, ${pillY.toFixed(1)}px, 0)`;
+            hintPillRef.current.style.visibility = 'visible';
+          }
+        }
+      }
+
       // --- Sync 96% SVG Jeweler's Loupe Reticle position directly (zero React re-renders) ---
       if (pluckedCountRef.current === FIBER_COUNT - 1) {
         const lastFiber = fibers.find((f) => f.state === 'attached');
@@ -804,6 +1011,7 @@ export const PhaseAlbedo: React.FC<PhaseAlbedoProps> = ({ onAlbedoComplete }) =>
       drag.speedPxPerSec = 0;
       drag.lastHapticStep = 0;
       drag.stretchPx = 0;
+      setIsDraggingFiber(true);
     },
     [screenToWorld],
   );
@@ -875,6 +1083,7 @@ export const PhaseAlbedo: React.FC<PhaseAlbedoProps> = ({ onAlbedoComplete }) =>
         drag.pointerId = null;
         drag.fiberId = null;
         drag.stretchPx = 0;
+        setIsDraggingFiber(false);
         handleFiberPlucked(fiber, world.x, world.y, nowMs);
       }
     },
@@ -901,6 +1110,7 @@ export const PhaseAlbedo: React.FC<PhaseAlbedoProps> = ({ onAlbedoComplete }) =>
       drag.fiberId = null;
       drag.stretchPx = 0;
       drag.lastHapticStep = 0;
+      setIsDraggingFiber(false);
     },
     [],
   );
@@ -918,6 +1128,7 @@ export const PhaseAlbedo: React.FC<PhaseAlbedoProps> = ({ onAlbedoComplete }) =>
     dragRef.current.pointerId = null;
     dragRef.current.fiberId = null;
     dragRef.current.stretchPx = 0;
+    setIsDraggingFiber(false);
     cameraRef.current.targetScale = 1;
     cameraRef.current.targetOffsetX = 0;
     cameraRef.current.targetOffsetY = 0;
@@ -947,9 +1158,8 @@ export const PhaseAlbedo: React.FC<PhaseAlbedoProps> = ({ onAlbedoComplete }) =>
         display: 'flex',
         flexDirection: 'column',
         justifyContent: 'space-between',
-        backgroundColor: 'var(--bg-ceramic, #F3EFE6)',
+        backgroundColor: 'transparent',
         color: 'var(--ink-primary, #18181B)',
-        transition: 'background-color 420ms ease',
         overflow: 'hidden',
       }}
     >
@@ -1222,6 +1432,122 @@ export const PhaseAlbedo: React.FC<PhaseAlbedoProps> = ({ onAlbedoComplete }) =>
           }}
         />
 
+        {/* Phase 2 Onboarding Ghost-Pull Cue (fades out & unmounts permanently after 1st pluck) */}
+        {!hintDismissed && (
+          <div
+            aria-hidden="true"
+            style={{
+              position: 'absolute',
+              inset: 0,
+              pointerEvents: 'none',
+              opacity: showOnboardingCue ? 1 : 0,
+              transition: `opacity ${HINT_FADE_MS}ms ease`,
+            }}
+          >
+            <svg
+              style={{
+                position: 'absolute',
+                inset: 0,
+                width: '100%',
+                height: '100%',
+                overflow: 'visible',
+              }}
+            >
+              {/* Soft citrus outer glow along radial pull trajectory */}
+              <path
+                ref={hintGlowPathRef}
+                fill="none"
+                stroke="rgba(255, 107, 0, 0.28)"
+                strokeWidth="7"
+                strokeLinecap="round"
+              />
+              {/* Crisp dashed trajectory arrow marching outward */}
+              <path
+                ref={hintArrowPathRef}
+                fill="none"
+                stroke="#F25C05"
+                strokeWidth="2.4"
+                strokeDasharray="6 5"
+                strokeLinecap="round"
+              />
+              {/* Radial outward arrowhead */}
+              <path
+                ref={hintArrowHeadRef}
+                fill="none"
+                stroke="#F25C05"
+                strokeWidth="2.4"
+                strokeLinecap="round"
+                strokeLinejoin="round"
+              />
+              {/* Subtle grab-zone anchor ring & expanding touch ripple at fiber belly/tip */}
+              <circle
+                ref={hintAnchorRingRef}
+                cx="0"
+                cy="0"
+                r="7"
+                fill="rgba(255, 255, 255, 0.35)"
+                stroke="rgba(242, 92, 5, 0.65)"
+                strokeWidth="1.5"
+              />
+              <circle
+                ref={hintRippleRef}
+                cx="0"
+                cy="0"
+                r="10"
+                fill="none"
+                stroke="rgba(242, 92, 5, 0.72)"
+                strokeWidth="1.8"
+                opacity="0"
+              />
+              {/* Gliding translucent finger ring */}
+              <g ref={hintFingerGroupRef} opacity="0">
+                <circle
+                  cx="0"
+                  cy="0"
+                  r="19"
+                  fill="rgba(255, 255, 255, 0.32)"
+                  stroke="rgba(242, 92, 5, 0.36)"
+                  strokeWidth="1.4"
+                />
+                <circle
+                  cx="0"
+                  cy="0"
+                  r="12.5"
+                  fill="rgba(255, 255, 255, 0.62)"
+                  stroke="#F25C05"
+                  strokeWidth="2.2"
+                />
+                <circle cx="0" cy="0" r="3.5" fill="#F25C05" />
+              </g>
+            </svg>
+
+            <div
+              ref={hintPillRef}
+              style={{
+                position: 'absolute',
+                top: 0,
+                left: 0,
+                padding: '6px 12px',
+                borderRadius: 999,
+                backgroundColor: 'rgba(255, 255, 255, 0.94)',
+                backdropFilter: 'blur(6px)',
+                WebkitBackdropFilter: 'blur(6px)',
+                border: '1px solid rgba(242, 92, 5, 0.32)',
+                boxShadow: '0 6px 18px rgba(24, 24, 27, 0.12)',
+                fontSize: 11,
+                fontWeight: 800,
+                letterSpacing: '0.05em',
+                color: 'var(--ink-primary, #18181B)',
+                whiteSpace: 'nowrap',
+                visibility: 'hidden',
+                willChange: 'transform',
+              }}
+            >
+              ТЯНИ НИТОЧКУ НАРУЖУ →
+            </div>
+          </div>
+        )}
+
         {/* 96% Climax: Jeweler's Magnifying Reticle SVG + Pill Badge */}
         {isClimax && (
           <>
@@ -1382,11 +1708,11 @@ export const PhaseAlbedo: React.FC<PhaseAlbedoProps> = ({ onAlbedoComplete }) =>
         style={{
           width: '100%',
           flexShrink: 0,
-          padding: '8px 20px 22px',
+          padding: '6px 20px 18px',
           display: 'flex',
           flexDirection: 'column',
           alignItems: 'center',
-          gap: 12,
+          gap: 8,
           opacity: exiting ? 0 : entered ? 1 : 0,
           transform: exiting
             ? 'translateY(24px)'
@@ -1400,23 +1726,51 @@ export const PhaseAlbedo: React.FC<PhaseAlbedoProps> = ({ onAlbedoComplete }) =>
           willChange: 'transform, opacity',
         }}
       >
-        <p
+        <div
           style={{
-            margin: 0,
-            fontSize: 16,
-            fontWeight: 500,
-            letterSpacing: '-0.01em',
-            color: 'var(--ink-primary, #18181B)',
+            display: 'flex',
+            flexDirection: 'column',
+            alignItems: 'center',
+            gap: 3,
             textAlign: 'center',
-            minHeight: 22,
           }}
         >
-          {isComplete
-            ? 'Идеальная чистота!'
-            : isClimax
-              ? 'Ещё чуть-чуть...'
-              : 'Снимай белые ниточки пальцем'}
-        </p>
+          <h2
+            style={{
+              margin: 0,
+              fontSize: 19,
+              fontWeight: 800,
+              letterSpacing: '-0.015em',
+              lineHeight: 1.15,
+              color: 'var(--ink-primary, #18181B)',
+              textTransform: 'uppercase',
+            }}
+          >
+            {isComplete ? 'ИДЕАЛЬНАЯ ЧИСТОТА!' : 'ЧИСТИМ НИТОЧКИ'}
+          </h2>
+          <p
+            style={{
+              margin: 0,
+              fontSize: pluckedCount === 0 ? 13.5 : 14.5,
+              fontWeight: pluckedCount === 0 ? 700 : 500,
+              letterSpacing: pluckedCount === 0 ? '0.02em' : '-0.01em',
+              color:
+                pluckedCount === 0
+                  ? 'var(--citrus-signal, #F25C05)'
+                  : 'var(--ink-muted, #63605A)',
+              minHeight: 20,
+              transition: 'color 220ms ease',
+            }}
+          >
+            {isComplete
+              ? 'Все белые ниточки сняты'
+              : isClimax
+                ? 'Ещё чуть-чуть...'
+                : pluckedCount === 0
+                  ? 'ПОТЯНИ БЕЛУЮ НИТОЧКУ ОТ ЦЕНТРА →'
+                  : 'Снимай белые ниточки пальцем'}
+          </p>
+        </div>
 
         {/* Cleanliness Progress Bar */}
         <div

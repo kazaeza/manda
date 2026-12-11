@@ -4,12 +4,13 @@ import {
   getCachedImage,
   loadImage,
 } from '../engine/sceneLayout';
-import type { SessionResult, UserStats } from '../types/game';
+import type { SeedHaul, SessionResult, UserStats } from '../types/game';
 
 export interface StoryCardPayload {
   result: SessionResult;
   stats: UserStats;
   userName: string;
+  seedHaul?: SeedHaul;
 }
 
 const CARD_W = 1080;
@@ -164,11 +165,32 @@ export async function generateStoryCardDataUrl({
   result,
   stats,
   userName,
+  seedHaul,
 }: StoryCardPayload): Promise<string> {
-  const [glossImg, goldenImg, paperImg] = await Promise.all([
+  const haul: SeedHaul = seedHaul ??
+    result.seedHaul ?? {
+      common: result.seedsCount,
+      silver: 0,
+      gold: result.hasGoldenSlice ? 1 : 0,
+      legendary: 0,
+    };
+
+  const [
+    glossImg,
+    tableImg,
+    paperImg,
+    seedCommonImg,
+    seedSilverImg,
+    seedGoldImg,
+    seedLegendaryImg,
+  ] = await Promise.all([
     tryGetImageFast(ASSET_URLS.gloss100),
-    result.hasGoldenSlice ? tryGetImageFast(ASSET_URLS.sliceGolden) : Promise.resolve(null),
+    tryGetImageFast(ASSET_URLS.bgNewYearTable, 180),
     tryGetImageFast(ASSET_URLS.paperGrainTile),
+    tryGetImageFast(ASSET_URLS.seedCommon, 120),
+    tryGetImageFast(ASSET_URLS.seedSilver, 120),
+    tryGetImageFast(ASSET_URLS.seedGold, 120),
+    tryGetImageFast(ASSET_URLS.seedLegendary, 120),
   ]);
 
   let offscreen: OffscreenCanvas | null = null;
@@ -190,14 +212,37 @@ export async function generateStoryCardDataUrl({
     throw new Error('2D Canvas context is unavailable');
   }
 
-  // 1. Warm #FAF6EE paper background
-  ctx.fillStyle = '#FAF6EE';
+  // 1. Warm #FAF5EB New Year tablecloth background + luminous center veil
+  ctx.fillStyle = '#FAF5EB';
   ctx.fillRect(0, 0, CARD_W, CARD_H);
+
+  if (tableImg) {
+    ctx.save();
+    const scale = Math.max(CARD_W / tableImg.naturalWidth, CARD_H / tableImg.naturalHeight);
+    const dw = tableImg.naturalWidth * scale;
+    const dh = tableImg.naturalHeight * scale;
+    ctx.drawImage(tableImg, (CARD_W - dw) / 2, (CARD_H - dh) / 2, dw, dh);
+    ctx.restore();
+
+    const veil = ctx.createRadialGradient(
+      CARD_W / 2,
+      CARD_H * 0.48,
+      140,
+      CARD_W / 2,
+      CARD_H * 0.48,
+      980,
+    );
+    veil.addColorStop(0, 'rgba(250, 245, 235, 0.94)');
+    veil.addColorStop(0.58, 'rgba(250, 245, 235, 0.84)');
+    veil.addColorStop(1, 'rgba(250, 245, 235, 0.48)');
+    ctx.fillStyle = veil;
+    ctx.fillRect(0, 0, CARD_W, CARD_H);
+  }
 
   // Subtle paper texture tile if loaded
   if (paperImg) {
     ctx.save();
-    ctx.globalAlpha = 0.28;
+    ctx.globalAlpha = 0.2;
     const pattern = ctx.createPattern(paperImg, 'repeat');
     if (pattern) {
       ctx.fillStyle = pattern;
@@ -206,26 +251,47 @@ export async function generateStoryCardDataUrl({
     ctx.restore();
   }
 
+  // Subtle festive golden bokeh lights around corners
+  const bokehSpots = [
+    [130, 240, 48],
+    [960, 290, 56],
+    [160, 1620, 52],
+    [930, 1580, 44],
+    [880, 460, 28],
+    [190, 520, 24],
+  ];
+  for (const [bx, by, br] of bokehSpots) {
+    const bGrad = ctx.createRadialGradient(bx, by, 2, bx, by, br);
+    bGrad.addColorStop(0, 'rgba(255, 236, 179, 0.72)');
+    bGrad.addColorStop(0.5, 'rgba(255, 196, 61, 0.25)');
+    bGrad.addColorStop(1, 'rgba(255, 196, 61, 0)');
+    ctx.fillStyle = bGrad;
+    ctx.beginPath();
+    ctx.arc(bx, by, br, 0, Math.PI * 2);
+    ctx.fill();
+  }
+
   // Soft warm ambient glow behind artwork
+  const hasGoldOrLeg = haul.gold > 0 || haul.legendary > 0;
   const centerGlow = ctx.createRadialGradient(
     CARD_W / 2,
-    780,
+    700,
     40,
     CARD_W / 2,
-    780,
-    460,
+    700,
+    420,
   );
   centerGlow.addColorStop(
     0,
-    result.hasGoldenSlice ? 'rgba(255, 196, 61, 0.24)' : 'rgba(255, 107, 0, 0.14)',
+    hasGoldOrLeg ? 'rgba(255, 196, 61, 0.28)' : 'rgba(255, 107, 0, 0.16)',
   );
-  centerGlow.addColorStop(1, 'rgba(250, 246, 238, 0)');
+  centerGlow.addColorStop(1, 'rgba(250, 245, 235, 0)');
   ctx.fillStyle = centerGlow;
-  ctx.fillRect(0, 280, CARD_W, 960);
+  ctx.fillRect(0, 260, CARD_W, 880);
 
   // 2. Decorative editorial hairline rules + millimeter ticks
   const marginX = 68;
-  ctx.strokeStyle = '#D8D3C8';
+  ctx.strokeStyle = 'rgba(216, 206, 188, 0.9)';
   ctx.lineWidth = 2;
   ctx.strokeRect(marginX, 72, CARD_W - marginX * 2, CARD_H - 144);
 
@@ -233,8 +299,8 @@ export async function generateStoryCardDataUrl({
   ctx.beginPath();
   ctx.moveTo(marginX, 178);
   ctx.lineTo(CARD_W - marginX, 178);
-  ctx.moveTo(marginX, CARD_H - 220);
-  ctx.lineTo(CARD_W - marginX, CARD_H - 220);
+  ctx.moveTo(marginX, CARD_H - 200);
+  ctx.lineTo(CARD_W - marginX, CARD_H - 200);
   ctx.stroke();
 
   // Millimeter ruler notches along top divider
@@ -247,31 +313,31 @@ export async function generateStoryCardDataUrl({
   ctx.stroke();
 
   // 3. Top Header
-  ctx.fillStyle = '#63605A';
-  ctx.font = '700 26px "Onest", -apple-system, BlinkMacSystemFont, sans-serif';
+  ctx.fillStyle = '#1F6E43';
+  ctx.font = '800 25px "Onest", -apple-system, BlinkMacSystemFont, sans-serif';
   ctx.textAlign = 'left';
-  ctx.fillText('МАНДАРИН MAX · 2027', marginX + 36, 138);
+  ctx.fillText('С НОВЫМ 2027 · МАНДАРИН MAX', marginX + 32, 138);
 
   ctx.textAlign = 'right';
   ctx.fillStyle = '#FF6B00';
-  ctx.fillText(`БИЛЕТОВ: ${stats.ticketsTotal}`, CARD_W - marginX - 36, 138);
+  ctx.fillText(`БИЛЕТОВ: ${stats.ticketsTotal}`, CARD_W - marginX - 32, 138);
 
   // 4. Personalized first_name Greeting
   const safeName = (userName || 'Друг').trim().slice(0, 24);
   ctx.textAlign = 'center';
   ctx.fillStyle = '#18181B';
-  ctx.font = '800 58px "Onest", -apple-system, BlinkMacSystemFont, sans-serif';
-  ctx.fillText(`${safeName},`, CARD_W / 2, 295);
+  ctx.font = '800 56px "Onest", -apple-system, BlinkMacSystemFont, sans-serif';
+  ctx.fillText(`${safeName},`, CARD_W / 2, 286);
 
   ctx.fillStyle = '#63605A';
-  ctx.font = '600 34px "Onest", -apple-system, BlinkMacSystemFont, sans-serif';
-  ctx.fillText('твой идеальный новогодний плод готов', CARD_W / 2, 355);
+  ctx.font = '600 32px "Onest", -apple-system, BlinkMacSystemFont, sans-serif';
+  ctx.fillText('новогодний мандарин почищен ✨', CARD_W / 2, 342);
 
   // 5. Fruit Artwork
   const fruitCx = CARD_W / 2;
-  const fruitCy = 720;
+  const fruitCy = 640;
   if (glossImg) {
-    const drawSize = 620;
+    const drawSize = 510;
     ctx.save();
     ctx.shadowColor = 'rgba(24, 24, 27, 0.16)';
     ctx.shadowBlur = 34;
@@ -284,20 +350,110 @@ export async function generateStoryCardDataUrl({
       drawSize,
     );
     ctx.restore();
-
-    if (goldenImg) {
-      ctx.save();
-      ctx.shadowColor = 'rgba(255, 180, 0, 0.55)';
-      ctx.shadowBlur = 28;
-      ctx.drawImage(goldenImg, fruitCx + 50, fruitCy - 270, 230, 230);
-      ctx.restore();
-    }
   } else {
-    drawFallbackMandarinArtwork(ctx, fruitCx, fruitCy, 235, result.hasGoldenSlice);
+    drawFallbackMandarinArtwork(ctx, fruitCx, fruitCy, 200, hasGoldOrLeg);
   }
 
-  // 6. Earned Badges
+  // 6. Seed Rarity Haul Strip (Блюдце для косточек)
+  const haulY = 935;
+  const haulW = CARD_W - marginX * 2 - 72;
+  const haulX = (CARD_W - haulW) / 2;
+  drawRoundedRect(ctx, haulX, haulY, haulW, 224, 30);
+  ctx.fillStyle = 'rgba(255, 255, 255, 0.9)';
+  ctx.fill();
+  ctx.strokeStyle = '#D8D3C8';
+  ctx.lineWidth = 2;
+  ctx.stroke();
+
+  ctx.textAlign = 'center';
+  ctx.fillStyle = '#63605A';
+  ctx.font = '800 22px "Onest", -apple-system, BlinkMacSystemFont, sans-serif';
+  ctx.fillText('УЛОВ КОСТОЧЕК ИЗ МАНДАРИНА', CARD_W / 2, haulY + 46);
+
+  const seedItems: Array<{
+    label: string;
+    count: number;
+    img: HTMLImageElement | null;
+    color: string;
+    bg: string;
+  }> = [
+    {
+      label: 'Обычные',
+      count: haul.common,
+      img: seedCommonImg,
+      color: '#785A3C',
+      bg: 'rgba(120, 90, 60, 0.09)',
+    },
+    {
+      label: 'Серебр.',
+      count: haul.silver,
+      img: seedSilverImg,
+      color: '#475569',
+      bg: 'rgba(148, 163, 184, 0.18)',
+    },
+    {
+      label: 'Золотые',
+      count: haul.gold,
+      img: seedGoldImg,
+      color: '#B45309',
+      bg: 'rgba(255, 196, 61, 0.24)',
+    },
+    {
+      label: 'Легенд.',
+      count: haul.legendary,
+      img: seedLegendaryImg,
+      color: '#9A3412',
+      bg: 'rgba(255, 138, 0, 0.22)',
+    },
+  ];
+
+  const tileGap = 16;
+  const tileW = (haulW - 56 - tileGap * 3) / 4;
+  const tileH = 134;
+  const tileY = haulY + 68;
+  seedItems.forEach((item, idx) => {
+    const tx = haulX + 28 + idx * (tileW + tileGap);
+    drawRoundedRect(ctx!, tx, tileY, tileW, tileH, 20);
+    ctx!.fillStyle = item.count > 0 ? item.bg : 'rgba(24, 24, 27, 0.035)';
+    ctx!.fill();
+
+    const cx = tx + tileW / 2;
+    if (item.img) {
+      ctx!.drawImage(item.img, cx - 22, tileY + 14, 44, 44);
+    } else {
+      ctx!.fillStyle = item.color;
+      ctx!.beginPath();
+      ctx!.arc(cx, tileY + 36, 16, 0, Math.PI * 2);
+      ctx!.fill();
+    }
+
+    ctx!.fillStyle = item.count > 0 ? item.color : '#63605A';
+    ctx!.font = '800 34px "Onest", -apple-system, BlinkMacSystemFont, sans-serif';
+    ctx!.fillText(String(item.count), cx, tileY + 95);
+
+    ctx!.fillStyle = '#63605A';
+    ctx!.font = '700 18px "Onest", -apple-system, BlinkMacSystemFont, sans-serif';
+    ctx!.fillText(item.label, cx, tileY + 122);
+  });
+
+  // 7. Earned Badges
   const badges: Array<{ label: string; bg: string; fg: string; border: string }> = [];
+  if (haul.legendary > 0) {
+    badges.push({
+      label: `ЛЕГЕНДАРНАЯ ×${haul.legendary}`,
+      bg: 'rgba(255, 138, 0, 0.18)',
+      fg: '#9A3412',
+      border: 'rgba(255, 107, 0, 0.5)',
+    });
+  }
+  if (haul.gold > 0) {
+    badges.push({
+      label: `ЗОЛОТАЯ ×${haul.gold}`,
+      bg: '#FFF1CC',
+      fg: '#B45309',
+      border: 'rgba(245, 158, 11, 0.48)',
+    });
+  }
   if (result.idealSpiral) {
     badges.push({
       label: 'ИДЕАЛЬНАЯ СПИРАЛЬ',
@@ -308,26 +464,10 @@ export async function generateStoryCardDataUrl({
   }
   if (result.perfection100) {
     badges.push({
-      label: 'ХИРУРГ ПО МАНДАРИНАМ',
+      label: '100% ГЛЯНЕЦ · ХИРУРГ',
       bg: 'rgba(31, 110, 67, 0.12)',
       fg: '#1F6E43',
       border: 'rgba(31, 110, 67, 0.28)',
-    });
-  }
-  if (result.seedsCount === 0) {
-    badges.push({
-      label: '0 КОСТОЧЕК!',
-      bg: 'rgba(255, 107, 0, 0.14)',
-      fg: '#1F6E43',
-      border: 'rgba(255, 107, 0, 0.35)',
-    });
-  }
-  if (result.hasGoldenSlice) {
-    badges.push({
-      label: 'ЗОЛОТАЯ ДОЛЬКА',
-      bg: '#FFF1CC',
-      fg: '#B45309',
-      border: 'rgba(245, 158, 11, 0.45)',
     });
   }
   if (badges.length === 0) {
@@ -339,20 +479,20 @@ export async function generateStoryCardDataUrl({
     });
   }
 
-  ctx.font = '800 26px "Onest", -apple-system, BlinkMacSystemFont, sans-serif';
-  let cursorY = 1090;
+  ctx.font = '800 24px "Onest", -apple-system, BlinkMacSystemFont, sans-serif';
+  let cursorY = 1192;
   let row: typeof badges = [];
   let rowWidth = 0;
   const maxRowW = CARD_W - marginX * 2 - 40;
-  const gap = 16;
+  const gap = 14;
 
   const flushRow = (items: typeof badges, totalW: number, y: number) => {
     let startX = (CARD_W - totalW) / 2;
     for (const item of items) {
       const textW = ctx!.measureText(item.label).width;
-      const pillW = textW + 48;
-      const pillH = 60;
-      drawRoundedRect(ctx!, startX, y, pillW, pillH, 30);
+      const pillW = textW + 44;
+      const pillH = 54;
+      drawRoundedRect(ctx!, startX, y, pillW, pillH, 27);
       ctx!.fillStyle = item.bg;
       ctx!.fill();
       ctx!.strokeStyle = item.border;
@@ -361,17 +501,17 @@ export async function generateStoryCardDataUrl({
 
       ctx!.fillStyle = item.fg;
       ctx!.textAlign = 'center';
-      ctx!.fillText(item.label, startX + pillW / 2, y + 39);
+      ctx!.fillText(item.label, startX + pillW / 2, y + 35);
       startX += pillW + gap;
     }
   };
 
   for (const badge of badges) {
-    const pillW = ctx.measureText(badge.label).width + 48;
+    const pillW = ctx.measureText(badge.label).width + 44;
     const added = row.length === 0 ? pillW : rowWidth + gap + pillW;
     if (added > maxRowW && row.length > 0) {
       flushRow(row, rowWidth, cursorY);
-      cursorY += 78;
+      cursorY += 70;
       row = [badge];
       rowWidth = pillW;
     } else {
@@ -381,15 +521,15 @@ export async function generateStoryCardDataUrl({
   }
   if (row.length > 0) {
     flushRow(row, rowWidth, cursorY);
-    cursorY += 78;
+    cursorY += 70;
   }
 
-  // 7. 2027 Prediction Box
-  const boxY = Math.max(cursorY + 34, 1285);
+  // 8. 2027 Prediction Box
+  const boxY = Math.max(cursorY + 24, 1365);
   const boxW = CARD_W - marginX * 2 - 72;
   const boxX = (CARD_W - boxW) / 2;
-  drawRoundedRect(ctx, boxX, boxY, boxW, 290, 34);
-  ctx.fillStyle = '#FFFFFF';
+  drawRoundedRect(ctx, boxX, boxY, boxW, 270, 32);
+  ctx.fillStyle = 'rgba(255, 255, 255, 0.94)';
   ctx.fill();
   ctx.strokeStyle = '#D8D3C8';
   ctx.lineWidth = 2;
@@ -398,21 +538,21 @@ export async function generateStoryCardDataUrl({
   ctx.textAlign = 'center';
   ctx.fillStyle = '#F25C05';
   ctx.font = '800 24px "Onest", -apple-system, BlinkMacSystemFont, sans-serif';
-  ctx.fillText('ПРОГНОЗ НА 2027 ГОД', CARD_W / 2, boxY + 62);
+  ctx.fillText('ПРОГНОЗ НА 2027 ГОД', CARD_W / 2, boxY + 58);
 
   ctx.fillStyle = '#18181B';
-  ctx.font = '700 36px "Onest", -apple-system, BlinkMacSystemFont, sans-serif';
+  ctx.font = '700 35px "Onest", -apple-system, BlinkMacSystemFont, sans-serif';
   const forecastLines = wrapLines(ctx, `«${result.predictionText}»`, boxW - 84);
-  const lineHeight = 48;
-  const startTextY = boxY + 132 + Math.max(0, (3 - forecastLines.length) * 16);
+  const lineHeight = 46;
+  const startTextY = boxY + 124 + Math.max(0, (3 - forecastLines.length) * 14);
   forecastLines.slice(0, 3).forEach((line, idx) => {
     ctx!.fillText(line, CARD_W / 2, startTextY + idx * lineHeight);
   });
 
-  // 8. Footer
+  // 9. Footer
   ctx.fillStyle = '#63605A';
   ctx.font = '600 26px "Onest", -apple-system, BlinkMacSystemFont, sans-serif';
-  ctx.fillText('Почисть свой мандарин и угости друзей в MAX', CARD_W / 2, CARD_H - 135);
+  ctx.fillText('Почисть свой мандарин и угости друзей в MAX', CARD_W / 2, CARD_H - 122);
 
   if (offscreen) {
     const blob = await offscreen.convertToBlob({ type: 'image/png' });

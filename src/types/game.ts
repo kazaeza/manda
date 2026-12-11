@@ -9,6 +9,15 @@ export type GamePhase =
 
 export type AlbedoMode = 'timed' | 'zen';
 
+export type SeedRarity = 'none' | 'common' | 'silver' | 'gold' | 'legendary';
+
+export interface SeedHaul {
+  common: number;
+  silver: number;
+  gold: number;
+  legendary: number;
+}
+
 export interface SessionResult {
   sessionId: string;
   seedsCount: number;
@@ -19,6 +28,8 @@ export interface SessionResult {
   idealSpiral: boolean;
   perfection100: boolean;
   albedoDurationMs: number;
+  isFirstOfDay?: boolean;
+  seedHaul?: SeedHaul;
 }
 
 export interface UserStats {

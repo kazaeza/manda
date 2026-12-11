@@ -10,9 +10,8 @@ function getGameplayStepIndex(phase: GamePhase, prankOpen: boolean): number | nu
     case 'PLUCKING_ALBEDO':
       return 1;
     case 'REVEAL_LOOT':
-      return 2;
     case 'SHARE_SLICES':
-      return 3;
+      return 2;
     default:
       return null;
   }
@@ -161,16 +160,16 @@ export const TopChrome: React.FC<TopChromeProps> = ({
           </div>
           {stepIndex !== null && (
             <div
-              aria-label={`Шаг ${stepIndex + 1} из 4`}
+              aria-label={`Шаг ${stepIndex + 1} из 3`}
               style={{
                 display: 'flex',
                 alignItems: 'center',
                 justifyContent: 'center',
-                gap: 4,
+                gap: 5,
                 marginTop: 4,
               }}
             >
-              {[0, 1, 2, 3].map((idx) => {
+              {[0, 1, 2].map((idx) => {
                 const isActive = idx === stepIndex;
                 const isPast = idx < stepIndex;
                 return (
@@ -179,12 +178,12 @@ export const TopChrome: React.FC<TopChromeProps> = ({
                     style={{
                       display: 'inline-block',
                       height: 3.5,
-                      width: isActive ? 16 : 4,
+                      width: isActive ? 18 : 5,
                       borderRadius: 999,
                       backgroundColor: isActive
                         ? '#FF6B00'
                         : isPast
-                          ? 'rgba(255, 107, 0, 0.36)'
+                          ? 'rgba(255, 107, 0, 0.38)'
                           : 'rgba(24, 24, 27, 0.16)',
                       transition: 'width 260ms var(--ease-spring), background-color 220ms ease',
                     }}

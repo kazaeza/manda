@@ -219,7 +219,6 @@ const localDemoApi = {
     const hasGoldenSlice = isFirstOfDay || Math.random() < goldenChance;
 
     let ticketsEarned = 0;
-    if (hasGoldenSlice) ticketsEarned += 1;
     if (payload.perfection100) ticketsEarned += 1;
     if (payload.idealSpiral) ticketsEarned += 1;
     state.stats.ticketsTotal += ticketsEarned;
@@ -254,6 +253,7 @@ const localDemoApi = {
       idealSpiral: payload.idealSpiral,
       perfection100: payload.perfection100,
       albedoDurationMs,
+      isFirstOfDay,
     };
   },
 
@@ -360,6 +360,7 @@ const localDemoApi = {
 
   async recordEatSlice(
     sessionId: string,
+    bonusTickets = 0,
   ): Promise<{ slicesLeft: number; stats: UserStats }> {
     const state = await loadDemoState();
     const session = state.sessions[sessionId];
@@ -373,9 +374,21 @@ const localDemoApi = {
       }
     }
     state.stats.slicesEaten += 1;
+    if (bonusTickets > 0) {
+      state.stats.ticketsTotal += bonusTickets;
+    }
 
     await saveDemoState(state);
     return { slicesLeft, stats: { ...state.stats } };
+  },
+
+  async awardBonusTickets(delta: number): Promise<UserStats> {
+    const state = await loadDemoState();
+    if (delta > 0) {
+      state.stats.ticketsTotal += delta;
+      await saveDemoState(state);
+    }
+    return { ...state.stats };
   },
 };
 
@@ -544,10 +557,15 @@ export const apiClient = {
 
   async recordEatSlice(
     sessionId: string,
+    bonusTickets = 0,
   ): Promise<{ slicesLeft: number; stats: UserStats }> {
     if (isDemoApiMode) {
-      return localDemoApi.recordEatSlice(sessionId);
+      return localDemoApi.recordEatSlice(sessionId, bonusTickets);
     }
-    return localDemoApi.recordEatSlice(sessionId);
+    return localDemoApi.recordEatSlice(sessionId, bonusTickets);
+  },
+
+  async awardBonusTickets(delta: number): Promise<UserStats> {
+    return localDemoApi.awardBonusTickets(delta);
   },
 };
