@@ -1,0 +1,20 @@
+{
+  "name": "mandarin-max-server",
+  "version": "1.0.0",
+  "description": "Zero-PII Node.js 22 backend for Mandarin MAX Mini App",
+  "type": "module",
+  "main": "./dist/index.js",
+  "scripts": {
+    "build": "tsc",
+    "start": "node dist/index.js",
+    "dev": "DEV_BYPASS_HMAC=1 node --experimental-strip-types --watch src/index.ts",
+    "test": "tsc && node --test test/api.test.mjs"
+  },
+  "engines": {
+    "node": ">=22.17.0"
+  },
+  "devDependencies": {
+    "@types/node": "^26.6.12",
+    "typescript": "^5.9.3"
+  }
+}
