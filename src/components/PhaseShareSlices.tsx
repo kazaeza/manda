@@ -7,6 +7,7 @@ import type {
   PhaseShareSlicesProps,
   SeedHaul,
   SeedRarity,
+  UserStats,
 } from '../types/game';
 import { generateAndDownloadStoryCard } from '../utils/storyCardGenerator';
 
@@ -15,6 +16,14 @@ const SLICE_SPRITES = [
   ASSET_URLS.sliceRegular2,
   ASSET_URLS.sliceRegular3,
 ] as const;
+
+const BITE_DURATION_MS = 340;
+const FLY_DURATION_MS = 620;
+const FLY_LAND_MS = 450;
+const SHARE_FLOAT_MS = 650;
+const NONE_SHOWCASE_MS = 650;
+
+type RevealStage = 'bite' | 'showcase' | 'fly';
 
 interface SliceSlot {
   id: number;
@@ -31,77 +40,96 @@ interface Droplet {
   size: number;
 }
 
-interface PoppingSeed {
+interface ActiveReveal {
   id: number;
-  rarity: Exclude<SeedRarity, 'none'>;
-  startX: number;
-  startY: number;
+  sliceId: number;
+  rarity: SeedRarity;
   tickets: number;
+  stage: RevealStage;
 }
 
-interface RevealBanner {
+interface FlyingSeed {
   id: number;
-  rarity: SeedRarity;
-  label: string;
+  rarity: Exclude<SeedRarity, 'none'>;
   tickets: number;
 }
 
 interface SeedMeta {
   rarity: Exclude<SeedRarity, 'none'>;
   shortLabel: string;
-  revealText: string;
+  pillText: string;
   tickets: number;
   assetUrl: string;
   accent: string;
   bg: string;
   border: string;
   glow: string;
+  medallionSize: number;
+  iconSize: number;
+  holdMs: number;
+  saucerOffsetX: number;
 }
 
 const SEED_META: Record<Exclude<SeedRarity, 'none'>, SeedMeta> = {
   common: {
     rarity: 'common',
     shortLabel: 'Обычная',
-    revealText: 'Обычная косточка',
+    pillText: 'Обычная косточка',
     tickets: 0,
     assetUrl: ASSET_URLS.seedCommon,
     accent: '#785A3C',
-    bg: 'rgba(120, 90, 60, 0.08)',
-    border: 'rgba(120, 90, 60, 0.22)',
-    glow: 'rgba(120, 90, 60, 0.2)',
+    bg: 'rgba(120, 90, 60, 0.1)',
+    border: 'rgba(120, 90, 60, 0.28)',
+    glow: 'rgba(120, 90, 60, 0.24)',
+    medallionSize: 72,
+    iconSize: 52,
+    holdMs: 720,
+    saucerOffsetX: -102,
   },
   silver: {
     rarity: 'silver',
     shortLabel: 'Серебр. +1',
-    revealText: 'Серебряная косточка! +1 билет',
+    pillText: 'СЕРЕБРЯНАЯ · +1 БИЛЕТ',
     tickets: 1,
     assetUrl: ASSET_URLS.seedSilver,
     accent: '#475569',
-    bg: 'rgba(148, 163, 184, 0.16)',
-    border: 'rgba(100, 116, 139, 0.34)',
-    glow: 'rgba(148, 163, 184, 0.5)',
+    bg: 'rgba(148, 163, 184, 0.18)',
+    border: 'rgba(100, 116, 139, 0.4)',
+    glow: 'rgba(148, 163, 184, 0.56)',
+    medallionSize: 80,
+    iconSize: 58,
+    holdMs: 1050,
+    saucerOffsetX: -34,
   },
   gold: {
     rarity: 'gold',
     shortLabel: 'Золотая +2',
-    revealText: 'Золотая косточка! +2 билета ✨',
+    pillText: 'ЗОЛОТАЯ КОСТОЧКА! · +2 БИЛЕТА',
     tickets: 2,
     assetUrl: ASSET_URLS.seedGold,
     accent: '#B45309',
-    bg: 'rgba(255, 196, 61, 0.2)',
-    border: 'rgba(245, 158, 11, 0.48)',
-    glow: 'rgba(255, 196, 61, 0.65)',
+    bg: 'rgba(255, 196, 61, 0.22)',
+    border: 'rgba(245, 158, 11, 0.52)',
+    glow: 'rgba(255, 196, 61, 0.72)',
+    medallionSize: 88,
+    iconSize: 64,
+    holdMs: 1250,
+    saucerOffsetX: 34,
   },
   legendary: {
     rarity: 'legendary',
     shortLabel: 'Легенд. +5',
-    revealText: 'ЛЕГЕНДАРНАЯ КОСТОЧКА! +5 билетов 🌟',
+    pillText: 'ЛЕГЕНДАРНАЯ! · +5 БИЛЕТОВ',
     tickets: 5,
     assetUrl: ASSET_URLS.seedLegendary,
     accent: '#9A3412',
-    bg: 'linear-gradient(135deg, rgba(255, 224, 130, 0.34), rgba(255, 107, 0, 0.2))',
-    border: 'rgba(255, 107, 0, 0.55)',
-    glow: 'rgba(255, 138, 0, 0.78)',
+    bg: 'linear-gradient(135deg, rgba(255, 224, 130, 0.36), rgba(255, 107, 0, 0.22))',
+    border: 'rgba(255, 107, 0, 0.58)',
+    glow: 'rgba(255, 138, 0, 0.82)',
+    medallionSize: 96,
+    iconSize: 70,
+    holdMs: 1500,
+    saucerOffsetX: 102,
   },
 };
 
@@ -117,6 +145,15 @@ function rollSeedRarity(
   guaranteedGoldSlice: number | null,
   alreadyHitGoldOrBetter: boolean,
 ): SeedRarity {
+  // Grounded early bites (bites #1 and #2): ONLY none / common / silver
+  if (eatNumber <= 2) {
+    const r = Math.random();
+    if (r < 0.3) return 'none'; // 30%
+    if (r < 0.82) return 'common'; // 52%
+    return 'silver'; // 18%
+  }
+
+  // Day-1 guarantee: at least one gold drops naturally across bites #4..#7
   if (
     guaranteedGoldSlice !== null &&
     !alreadyHitGoldOrBetter &&
@@ -124,12 +161,22 @@ function rollSeedRarity(
   ) {
     return 'gold';
   }
+
   const r = Math.random();
   if (r < 0.28) return 'none'; // 28%
-  if (r < 0.76) return 'common'; // 48%
-  if (r < 0.9) return 'silver'; // 14%
+  if (r < 0.74) return 'common'; // 46%
+  if (r < 0.9) return 'silver'; // 16%
   if (r < 0.98) return 'gold'; // 8%
   return 'legendary'; // 2%
+}
+
+function formatTicketsWord(count: number): string {
+  const mod100 = count % 100;
+  const mod10 = count % 10;
+  if (mod100 >= 11 && mod100 <= 14) return 'билетов';
+  if (mod10 === 1) return 'билет';
+  if (mod10 >= 2 && mod10 <= 4) return 'билета';
+  return 'билетов';
 }
 
 export const PhaseShareSlices: React.FC<PhaseShareSlicesProps> = ({
@@ -159,12 +206,12 @@ export const PhaseShareSlices: React.FC<PhaseShareSlicesProps> = ({
   );
   const [eatenCount, setEatenCount] = useState(0);
   const [lastSliceOutcome, setLastSliceOutcome] = useState<
-    'none' | 'shared' | 'eaten'
-  >('none');
+    'shared' | 'eaten' | null
+  >(null);
   const [showSummary, setShowSummary] = useState(false);
   const [droplets, setDroplets] = useState<Droplet[]>([]);
-  const [poppingSeeds, setPoppingSeeds] = useState<PoppingSeed[]>([]);
-  const [banner, setBanner] = useState<RevealBanner | null>(null);
+  const [activeReveal, setActiveReveal] = useState<ActiveReveal | null>(null);
+  const [flyingSeeds, setFlyingSeeds] = useState<FlyingSeed[]>([]);
   const [pulsingRarity, setPulsingRarity] = useState<
     Exclude<SeedRarity, 'none'> | null
   >(null);
@@ -176,26 +223,45 @@ export const PhaseShareSlices: React.FC<PhaseShareSlicesProps> = ({
   const [cardSavedHint, setCardSavedHint] = useState(false);
   const [brokenAssets, setBrokenAssets] = useState<Record<string, boolean>>({});
 
-  // Day-1 guaranteed gold seed discovery on slice #3..#8
+  // Day-1 guaranteed gold seed discovery across bites #4..#7 of a player's first fruit
   const guaranteedGoldSliceRef = useRef<number | null>(
     result.isFirstOfDay || stats.mandarinsPeeled <= 1
-      ? 3 + Math.floor(Math.random() * 6)
+      ? 4 + Math.floor(Math.random() * 4)
       : null,
   );
   const hitGoldOrBetterRef = useRef(false);
   const eatenCountRef = useRef(0);
-  const timersRef = useRef<number[]>([]);
+  const activeRevealStageRef = useRef<RevealStage | null>(null);
+  const activeRevealIdRef = useRef<number | null>(null);
+  const statsRef = useRef<UserStats>(stats);
+  statsRef.current = stats;
+
+  const isMountedRef = useRef(true);
+  const timersRef = useRef<Set<number>>(new Set());
   const seqRef = useRef(0);
   const pendingGiftRef = useRef<{ link: string } | null>(null);
 
-  useEffect(() => {
-    const raf = window.requestAnimationFrame(() => setEntered(true));
-    return () => {
-      window.cancelAnimationFrame(raf);
-      for (const t of timersRef.current) {
-        window.clearTimeout(t);
+  const scheduleTimer = useCallback((fn: () => void, ms: number): number => {
+    const id = window.setTimeout(() => {
+      timersRef.current.delete(id);
+      if (isMountedRef.current) {
+        fn();
       }
-      timersRef.current = [];
+    }, ms);
+    timersRef.current.add(id);
+    return id;
+  }, []);
+
+  useEffect(() => {
+    isMountedRef.current = true;
+    const raf = window.requestAnimationFrame(() => {
+      if (isMountedRef.current) setEntered(true);
+    });
+    return () => {
+      isMountedRef.current = false;
+      window.cancelAnimationFrame(raf);
+      timersRef.current.forEach((t) => window.clearTimeout(t));
+      timersRef.current.clear();
     };
   }, []);
 
@@ -204,43 +270,75 @@ export const PhaseShareSlices: React.FC<PhaseShareSlicesProps> = ({
     [slices],
   );
   const slicesLeft = activeSlices.length;
-  const isLastSliceDilemma = slicesLeft === 1 && !showSummary;
+
+  // Keep slice #10 on the ring while slice #9's bite/showcase is still playing
+  const isFinishingNinthSlice =
+    slicesLeft === 1 &&
+    lastSliceOutcome === null &&
+    activeReveal !== null &&
+    activeReveal.stage !== 'fly';
+
+  // Sticky dilemma state: never flashes back to "Осталось: 0 из 10" during outgoing animations
+  const isLastSliceDilemma =
+    ((slicesLeft === 1 && !isFinishingNinthSlice) ||
+      lastSliceOutcome !== null) &&
+    !showSummary;
+
+  const isRevealLocked =
+    activeReveal !== null && activeReveal.stage !== 'fly';
+
+  const showFirstSliceCue =
+    eatenCount === 0 &&
+    !activeReveal &&
+    !isLastSliceDilemma &&
+    !showSummary;
 
   const markBroken = (key: string) => {
     setBrokenAssets((prev) => (prev[key] ? prev : { ...prev, [key]: true }));
   };
 
-  const spawnJuiceDroplets = useCallback((cx: number, cy: number) => {
-    const burst: Droplet[] = [
-      { id: ++seqRef.current, x: cx, y: cy, dx: -36, dy: -16, size: 8 },
-      { id: ++seqRef.current, x: cx, y: cy, dx: -14, dy: 34, size: 6 },
-      { id: ++seqRef.current, x: cx, y: cy, dx: 22, dy: 32, size: 7 },
-      { id: ++seqRef.current, x: cx, y: cy, dx: 38, dy: -10, size: 6 },
-    ];
-    setDroplets((prev) => [...prev, ...burst]);
-    const t = window.setTimeout(() => {
-      const ids = new Set(burst.map((b) => b.id));
-      setDroplets((prev) => prev.filter((d) => !ids.has(d.id)));
-    }, 520);
-    timersRef.current.push(t);
-  }, []);
+  const spawnJuiceDroplets = useCallback(
+    (cx: number, cy: number) => {
+      const burst: Droplet[] = [
+        { id: ++seqRef.current, x: cx, y: cy, dx: -40, dy: -22, size: 8 },
+        { id: ++seqRef.current, x: cx, y: cy, dx: -18, dy: 38, size: 6 },
+        { id: ++seqRef.current, x: cx, y: cy, dx: 24, dy: 34, size: 7 },
+        { id: ++seqRef.current, x: cx, y: cy, dx: 42, dy: -14, size: 7 },
+        { id: ++seqRef.current, x: cx, y: cy, dx: -6, dy: -42, size: 6 },
+        { id: ++seqRef.current, x: cx, y: cy, dx: 30, dy: 16, size: 5 },
+      ];
+      setDroplets((prev) => [...prev, ...burst]);
+      scheduleTimer(() => {
+        const ids = new Set(burst.map((b) => b.id));
+        setDroplets((prev) => prev.filter((d) => !ids.has(d.id)));
+      }, 520);
+    },
+    [scheduleTimer],
+  );
 
   const handleEatSlice = useCallback(
-    async (
+    (
       sliceId: number,
       stageX: number,
       stageY: number,
       isFinalSlice = false,
     ) => {
-      // Prevent eating the final slice via direct rosette tap when in dilemma —
-      // user can still tap it or click "Съесть самому", both trigger eating cleanly.
-      setSlices((prev) =>
-        prev.map((s) => (s.id === sliceId ? { ...s, status: 'eating' } : s)),
-      );
+      // Input guard: ignore rapid taps during 'bite' and 'showcase' (unlocked once 'fly' starts)
+      if (
+        activeRevealStageRef.current === 'bite' ||
+        activeRevealStageRef.current === 'showcase'
+      ) {
+        return;
+      }
 
+      const revealId = ++seqRef.current;
       eatenCountRef.current += 1;
       const eatNum = eatenCountRef.current;
       setEatenCount(eatNum);
+
+      if (isFinalSlice) {
+        setLastSliceOutcome('eaten');
+      }
 
       const rarity = rollSeedRarity(
         eatNum,
@@ -251,113 +349,151 @@ export const PhaseShareSlices: React.FC<PhaseShareSlicesProps> = ({
         hitGoldOrBetterRef.current = true;
       }
 
+      const bonusTickets = rarity === 'none' ? 0 : SEED_META[rarity].tickets;
+
+      // Fire API recording immediately, but sync top-bar stats update with saucer landing
+      let landed = false;
+      let resolvedStats: UserStats | null = null;
+      const applyStatsIfReady = () => {
+        if (!isMountedRef.current || !resolvedStats) return;
+        onStatsUpdated(resolvedStats);
+        resolvedStats = null;
+      };
+
+      void apiClient
+        .recordEatSlice(result.sessionId, bonusTickets)
+        .then((res) => {
+          resolvedStats = res.stats;
+          if (landed) {
+            applyStatsIfReady();
+          }
+        })
+        .catch(() => {
+          resolvedStats = {
+            ...statsRef.current,
+            slicesEaten: statsRef.current.slicesEaten + 1,
+            ticketsTotal: statsRef.current.ticketsTotal + bonusTickets,
+          };
+          if (landed) {
+            applyStatsIfReady();
+          }
+        });
+
+      // Beat 1 ('bite', 0-340ms)
+      activeRevealStageRef.current = 'bite';
+      activeRevealIdRef.current = revealId;
+      setActiveReveal({
+        id: revealId,
+        sliceId,
+        rarity,
+        tickets: bonusTickets,
+        stage: 'bite',
+      });
+
+      setSlices((prev) =>
+        prev.map((s) => (s.id === sliceId ? { ...s, status: 'eating' } : s)),
+      );
+
       soundEngine.playBiteJuicy();
+      maxBridge.hapticImpact('light');
       spawnJuiceDroplets(stageX, stageY);
 
-      let bonusTickets = 0;
-      if (rarity === 'none') {
-        maxBridge.hapticImpact('light');
-        setBanner({
-          id: ++seqRef.current,
-          rarity: 'none',
-          label: 'Сочная! Без косточек',
-          tickets: 0,
-        });
-      } else {
-        const meta = SEED_META[rarity];
-        bonusTickets = meta.tickets;
+      // Transition to Beat 2 ('showcase') at 340ms
+      scheduleTimer(() => {
+        setSlices((prev) =>
+          prev.map((s) => (s.id === sliceId ? { ...s, status: 'gone' } : s)),
+        );
 
-        if (rarity === 'common') {
-          maxBridge.hapticImpact('light');
-        } else if (rarity === 'silver') {
+        activeRevealStageRef.current = 'showcase';
+        activeRevealIdRef.current = revealId;
+        setActiveReveal({
+          id: revealId,
+          sliceId,
+          rarity,
+          tickets: bonusTickets,
+          stage: 'showcase',
+        });
+
+        if (rarity === 'silver') {
           maxBridge.hapticImpact('medium');
           soundEngine.playTicketChime();
         } else if (rarity === 'gold') {
           maxBridge.hapticNotification('success');
           soundEngine.playGlossDing();
           setFestiveFlash('gold');
-          const ft = window.setTimeout(() => setFestiveFlash(null), 700);
-          timersRef.current.push(ft);
-        } else {
+          scheduleTimer(() => setFestiveFlash(null), 850);
+        } else if (rarity === 'legendary') {
           maxBridge.hapticNotification('success');
           soundEngine.playGlossDing();
           setFestiveFlash('legendary');
-          const ft = window.setTimeout(() => setFestiveFlash(null), 950);
-          timersRef.current.push(ft);
+          scheduleTimer(() => setFestiveFlash(null), 1100);
         }
 
-        const popId = ++seqRef.current;
-        setPoppingSeeds((prev) => [
-          ...prev,
-          {
-            id: popId,
-            rarity,
-            startX: stageX,
-            startY: stageY,
-            tickets: bonusTickets,
-          },
-        ]);
-        setBanner({
-          id: popId,
-          rarity,
-          label: meta.revealText,
-          tickets: bonusTickets,
-        });
+        const holdMs =
+          rarity === 'none' ? NONE_SHOWCASE_MS : SEED_META[rarity].holdMs;
 
-        const landTimer = window.setTimeout(() => {
-          setSeedHaul((prev) => ({ ...prev, [rarity]: prev[rarity] + 1 }));
-          setPulsingRarity(rarity);
-          const clearPulse = window.setTimeout(() => setPulsingRarity(null), 420);
-          timersRef.current.push(clearPulse);
-        }, 260);
-        timersRef.current.push(landTimer);
+        // Transition to Beat 3 ('fly') or finish ('none') after showcase hold
+        scheduleTimer(() => {
+          if (rarity === 'none') {
+            landed = true;
+            applyStatsIfReady();
+            if (activeRevealIdRef.current === revealId) {
+              activeRevealStageRef.current = null;
+              activeRevealIdRef.current = null;
+            }
+            setActiveReveal((prev) => (prev?.id === revealId ? null : prev));
+            if (isFinalSlice) {
+              scheduleTimer(() => setShowSummary(true), 140);
+            }
+            return;
+          }
 
-        const cleanupPop = window.setTimeout(() => {
-          setPoppingSeeds((prev) => prev.filter((p) => p.id !== popId));
-        }, 760);
-        timersRef.current.push(cleanupPop);
-      }
+          // Enter Beat 3 ('fly', 620ms) — re-enables slice tapping immediately!
+          if (activeRevealIdRef.current === revealId) {
+            activeRevealStageRef.current = 'fly';
+          }
+          setActiveReveal((prev) =>
+            prev?.id === revealId ? { ...prev, stage: 'fly' } : prev,
+          );
+          setFlyingSeeds((prev) => [
+            ...prev,
+            { id: revealId, rarity, tickets: bonusTickets },
+          ]);
 
-      if (bonusTickets > 0) {
-        setTicketsFromFruit((prev) => prev + bonusTickets);
-      }
+          // Medallion lands in Блюдце для косточек -> pulse slot + increment counter + tickets
+          scheduleTimer(() => {
+            landed = true;
+            setSeedHaul((prev) => ({ ...prev, [rarity]: prev[rarity] + 1 }));
+            setPulsingRarity(rarity);
+            if (bonusTickets > 0) {
+              setTicketsFromFruit((prev) => prev + bonusTickets);
+            }
+            applyStatsIfReady();
+            scheduleTimer(() => {
+              setPulsingRarity((prev) => (prev === rarity ? null : prev));
+            }, 420);
+          }, FLY_LAND_MS);
 
-      const removeTimer = window.setTimeout(() => {
-        setSlices((prev) =>
-          prev.map((s) => (s.id === sliceId ? { ...s, status: 'gone' } : s)),
-        );
-      }, 320);
-      timersRef.current.push(removeTimer);
-
-      if (isFinalSlice) {
-        setLastSliceOutcome('eaten');
-        const summaryTimer = window.setTimeout(() => {
-          setShowSummary(true);
-        }, 760);
-        timersRef.current.push(summaryTimer);
-      }
-
-      try {
-        const res = await apiClient.recordEatSlice(
-          result.sessionId,
-          bonusTickets,
-        );
-        onStatsUpdated(res.stats);
-      } catch {
-        if (bonusTickets > 0) {
-          onStatsUpdated({
-            ...stats,
-            slicesEaten: stats.slicesEaten + 1,
-            ticketsTotal: stats.ticketsTotal + bonusTickets,
-          });
-        }
-      }
+          // Complete fly animation at 620ms
+          scheduleTimer(() => {
+            setFlyingSeeds((prev) => prev.filter((f) => f.id !== revealId));
+            if (activeRevealIdRef.current === revealId) {
+              activeRevealStageRef.current = null;
+              activeRevealIdRef.current = null;
+            }
+            setActiveReveal((prev) => (prev?.id === revealId ? null : prev));
+            if (isFinalSlice) {
+              setShowSummary(true);
+            }
+          }, FLY_DURATION_MS);
+        }, holdMs);
+      }, BITE_DURATION_MS);
     },
-    [onStatsUpdated, result.sessionId, spawnJuiceDroplets, stats],
+    [onStatsUpdated, result.sessionId, scheduleTimer, spawnJuiceDroplets],
   );
 
   const handleShareLastSlice = useCallback(async () => {
-    if (busyShare) return;
+    if (busyShare || lastSliceOutcome !== null) return;
     const target = activeSlices[0];
     if (!target) return;
 
@@ -378,48 +514,61 @@ export const PhaseShareSlices: React.FC<PhaseShareSlicesProps> = ({
         link,
       });
 
+      if (!isMountedRef.current) return;
+
       if (shareStatus === 'shared') {
         pendingGiftRef.current = null;
         maxBridge.hapticNotification('success');
         soundEngine.playTicketChime();
 
+        setLastSliceOutcome('shared');
         setSlices((prev) =>
           prev.map((s) =>
             s.id === target.id ? { ...s, status: 'sharing' } : s,
           ),
         );
         setTicketsFromFruit((prev) => prev + 2);
-        setLastSliceOutcome('shared');
 
         const updatedStats = await apiClient
           .awardBonusTickets(2)
           .catch(() => null);
-        if (updatedStats) {
-          onStatsUpdated(updatedStats);
-        } else {
-          onStatsUpdated({
-            ...stats,
-            slicesShared: stats.slicesShared + 1,
-            ticketsTotal: stats.ticketsTotal + 2,
-          });
+        if (isMountedRef.current) {
+          if (updatedStats) {
+            onStatsUpdated(updatedStats);
+          } else {
+            onStatsUpdated({
+              ...statsRef.current,
+              slicesShared: statsRef.current.slicesShared + 1,
+              ticketsTotal: statsRef.current.ticketsTotal + 2,
+            });
+          }
         }
 
-        const t = window.setTimeout(() => {
+        scheduleTimer(() => {
           setSlices((prev) =>
             prev.map((s) =>
               s.id === target.id ? { ...s, status: 'gone' } : s,
             ),
           );
           setShowSummary(true);
-        }, 420);
-        timersRef.current.push(t);
+        }, SHARE_FLOAT_MS);
       }
+      // If 'cancelled', stay calmly on "ОСТАЛАСЬ ПОСЛЕДНЯЯ ДОЛЬКА"
     } catch {
       // Ignore transient share errors
     } finally {
-      setBusyShare(false);
+      if (isMountedRef.current) {
+        setBusyShare(false);
+      }
     }
-  }, [activeSlices, busyShare, onStatsUpdated, result.sessionId, stats]);
+  }, [
+    activeSlices,
+    busyShare,
+    lastSliceOutcome,
+    onStatsUpdated,
+    result.sessionId,
+    scheduleTimer,
+  ]);
 
   const handleSaveCard = async () => {
     if (savingCard) return;
@@ -432,11 +581,13 @@ export const PhaseShareSlices: React.FC<PhaseShareSlicesProps> = ({
         userName,
         seedHaul,
       });
+      if (!isMountedRef.current) return;
       setCardSavedHint(true);
-      const t = window.setTimeout(() => setCardSavedHint(false), 2400);
-      timersRef.current.push(t);
+      scheduleTimer(() => setCardSavedHint(false), 2400);
     } finally {
-      setSavingCard(false);
+      if (isMountedRef.current) {
+        setSavingCard(false);
+      }
     }
   };
 
@@ -467,9 +618,9 @@ export const PhaseShareSlices: React.FC<PhaseShareSlicesProps> = ({
             zIndex: 5,
             background:
               festiveFlash === 'legendary'
-                ? 'radial-gradient(circle at 50% 44%, rgba(255, 196, 61, 0.36) 0%, rgba(255, 107, 0, 0.14) 52%, transparent 80%)'
-                : 'radial-gradient(circle at 50% 44%, rgba(255, 206, 86, 0.26) 0%, transparent 72%)',
-            animation: 'festivePulse 700ms ease-out forwards',
+                ? 'radial-gradient(circle at 50% 44%, rgba(255, 196, 61, 0.38) 0%, rgba(255, 107, 0, 0.16) 52%, transparent 80%)'
+                : 'radial-gradient(circle at 50% 44%, rgba(255, 206, 86, 0.28) 0%, transparent 72%)',
+            animation: 'festivePulse 850ms ease-out forwards',
           }}
         />
       )}
@@ -512,7 +663,7 @@ export const PhaseShareSlices: React.FC<PhaseShareSlicesProps> = ({
               }}
             >
               {lastSliceOutcome === 'shared'
-                ? 'ПОСЛЕДНЯЯ ДОЛЬКА ПОДАРЕНА · +2 БИЛЕТА'
+                ? 'ПОСЛЕДНЯЯ ДОЛЬКА ПОДАРЕНА!'
                 : 'ВСЕ 10 ДОЛЕК СЪЕДЕНЫ!'}
             </div>
             <h2
@@ -537,15 +688,26 @@ export const PhaseShareSlices: React.FC<PhaseShareSlicesProps> = ({
                 gap: 6,
                 padding: '4px 12px',
                 borderRadius: 999,
-                backgroundColor: 'rgba(255, 196, 61, 0.22)',
-                border: '1px solid rgba(245, 158, 11, 0.42)',
-                color: '#9A3412',
+                backgroundColor:
+                  lastSliceOutcome === 'shared'
+                    ? 'rgba(31, 110, 67, 0.14)'
+                    : 'rgba(255, 196, 61, 0.22)',
+                border:
+                  lastSliceOutcome === 'shared'
+                    ? '1px solid rgba(31, 110, 67, 0.34)'
+                    : '1px solid rgba(245, 158, 11, 0.42)',
+                color:
+                  lastSliceOutcome === 'shared'
+                    ? 'var(--leaf-green)'
+                    : '#9A3412',
                 fontSize: 11.5,
                 fontWeight: 800,
                 letterSpacing: '0.04em',
               }}
             >
-              ФИНАЛЬНЫЙ ВЫБОР · 1 ИЗ 10
+              {lastSliceOutcome === 'shared'
+                ? 'ПОДАРОК ОТПРАВЛЕН · +2 БИЛЕТА'
+                : 'ФИНАЛЬНЫЙ ВЫБОР · 1 ИЗ 10'}
             </div>
             <h2
               style={{
@@ -557,7 +719,9 @@ export const PhaseShareSlices: React.FC<PhaseShareSlicesProps> = ({
                 lineHeight: 1.12,
               }}
             >
-              ОСТАЛАСЬ ПОСЛЕДНЯЯ ДОЛЬКА
+              {lastSliceOutcome === 'shared'
+                ? 'ДОЛЬКА ЛЕТИТ К ДРУГУ!'
+                : 'ОСТАЛАСЬ ПОСЛЕДНЯЯ ДОЛЬКА'}
             </h2>
             <p
               style={{
@@ -567,7 +731,9 @@ export const PhaseShareSlices: React.FC<PhaseShareSlicesProps> = ({
                 color: 'var(--ink-muted)',
               }}
             >
-              Поделиться долькой или съесть самому?
+              {lastSliceOutcome === 'shared'
+                ? 'Щедрость приносит удачу и бонусные билеты'
+                : 'Поделиться долькой или съесть самому?'}
             </p>
           </>
         ) : (
@@ -592,14 +758,14 @@ export const PhaseShareSlices: React.FC<PhaseShareSlicesProps> = ({
             <h2
               style={{
                 margin: 0,
-                fontSize: 22,
+                fontSize: 21,
                 fontWeight: 800,
                 letterSpacing: '-0.02em',
                 color: 'var(--ink-primary)',
-                lineHeight: 1.12,
+                lineHeight: 1.14,
               }}
             >
-              ЕШЬ ДОЛЬКИ И ИЩИ КОСТОЧКИ
+              НАЖМИ НА ДОЛЬКУ, ЧТОБЫ СЪЕСТЬ
             </h2>
             <p
               style={{
@@ -609,7 +775,7 @@ export const PhaseShareSlices: React.FC<PhaseShareSlicesProps> = ({
                 color: 'var(--ink-muted)',
               }}
             >
-              Тапни по дольке — узнай, что внутри
+              Внутри долек прячутся счастливые косточки
             </p>
           </>
         )}
@@ -639,6 +805,7 @@ export const PhaseShareSlices: React.FC<PhaseShareSlicesProps> = ({
               alignItems: 'center',
               justifyContent: 'center',
               flexShrink: 0,
+              overflow: 'visible',
             }}
           >
             {/* Subtle Warm Porcelain Dish */}
@@ -649,7 +816,7 @@ export const PhaseShareSlices: React.FC<PhaseShareSlicesProps> = ({
                 height: isLastSliceDilemma ? 216 : 252,
                 borderRadius: '50%',
                 background:
-                  'radial-gradient(circle at 36% 30%, rgba(255,255,255,0.95) 0%, rgba(248,242,231,0.88) 64%, rgba(232,223,207,0.84) 100%)',
+                  'radial-gradient(circle at 36% 30%, rgba(255,255,255,0.96) 0%, rgba(248,242,231,0.9) 64%, rgba(232,223,207,0.85) 100%)',
                 border: isLastSliceDilemma
                   ? '2px solid rgba(255, 196, 61, 0.65)'
                   : '1.5px solid rgba(255, 255, 255, 0.92)',
@@ -673,7 +840,7 @@ export const PhaseShareSlices: React.FC<PhaseShareSlicesProps> = ({
               }}
             />
 
-            {/* Golden Halo Pedestal glow when 1 slice remains */}
+            {/* Golden Halo Pedestal glow when in Last-Slice Dilemma */}
             {isLastSliceDilemma && (
               <div
                 aria-hidden="true"
@@ -690,27 +857,111 @@ export const PhaseShareSlices: React.FC<PhaseShareSlicesProps> = ({
               />
             )}
 
-            {/* Slices in Circular Rosette (or centered on pedestal for final slice) */}
+            {/* First-Slice Onboarding Visual Cues on Slice #0 (top 12-o'clock wedge) */}
+            {showFirstSliceCue && slices[0]?.status === 'active' && (
+              <>
+                {/* Concentric animated tap ripples centered on Slice #0 (144, 56) */}
+                <span
+                  aria-hidden="true"
+                  style={{
+                    position: 'absolute',
+                    left: 144,
+                    top: 56,
+                    width: 66,
+                    height: 66,
+                    borderRadius: '50%',
+                    border: '2px solid rgba(255, 107, 0, 0.62)',
+                    pointerEvents: 'none',
+                    zIndex: 12,
+                    animation: 'firstTapRipple 1.85s ease-out infinite',
+                  }}
+                />
+                <span
+                  aria-hidden="true"
+                  style={{
+                    position: 'absolute',
+                    left: 144,
+                    top: 56,
+                    width: 66,
+                    height: 66,
+                    borderRadius: '50%',
+                    border: '2px solid rgba(255, 148, 41, 0.52)',
+                    pointerEvents: 'none',
+                    zIndex: 12,
+                    animation: 'firstTapRipple 1.85s ease-out 0.65s infinite',
+                  }}
+                />
+                {/* Gentle pulsing warm citrus ring framing Slice #0 */}
+                <span
+                  aria-hidden="true"
+                  style={{
+                    position: 'absolute',
+                    left: 144,
+                    top: 56,
+                    width: 84,
+                    height: 84,
+                    borderRadius: '50%',
+                    border: '2.5px solid rgba(255, 107, 0, 0.72)',
+                    boxShadow: '0 0 18px rgba(255, 107, 0, 0.36)',
+                    pointerEvents: 'none',
+                    zIndex: 13,
+                    animation: 'firstSliceRingPulse 1.6s ease-in-out infinite',
+                  }}
+                />
+                {/* Floating pill positioned cleanly beside/above Slice #0 */}
+                <div
+                  aria-hidden="true"
+                  style={{
+                    position: 'absolute',
+                    top: 0,
+                    left: '50%',
+                    marginLeft: 18,
+                    padding: '4px 10px',
+                    borderRadius: 999,
+                    background:
+                      'linear-gradient(135deg, #FF7A00 0%, #FF5500 100%)',
+                    color: '#FFFFFF',
+                    fontSize: 11,
+                    fontWeight: 800,
+                    letterSpacing: '0.03em',
+                    whiteSpace: 'nowrap',
+                    boxShadow:
+                      '0 6px 14px rgba(255, 107, 0, 0.36), 0 0 0 2px rgba(255,255,255,0.9)',
+                    pointerEvents: 'none',
+                    zIndex: 32,
+                    animation: 'cueFloat 1.5s ease-in-out infinite',
+                  }}
+                >
+                  ТАПНИ ДОЛЬКУ 👇
+                </div>
+              </>
+            )}
+
+            {/* Slices in Circular Rosette (or non-clickable centered pedestal in dilemma mode) */}
             {slices.map((slice, index) => {
               if (slice.status === 'gone') return null;
 
-              const isSingleFinal =
-                slicesLeft === 1 && slice.status === 'active';
+              const isPedestalSlice = isLastSliceDilemma;
               const angleDeg = index * 36 - 90;
               const angleRad = (angleDeg * Math.PI) / 180;
               const radius = 78;
-              const baseX = isSingleFinal ? 0 : Math.cos(angleRad) * radius;
-              const baseY = isSingleFinal ? -4 : Math.sin(angleRad) * radius;
-              const rot = isSingleFinal ? -10 : angleDeg + 90;
+              const baseX = isPedestalSlice ? 0 : Math.cos(angleRad) * radius;
+              const baseY = isPedestalSlice ? -4 : Math.sin(angleRad) * radius;
+              const rot = isPedestalSlice ? -10 : angleDeg + 90;
+              const baseScale = isPedestalSlice ? 1.48 : 1;
 
-              let transformStr = `translate(${baseX.toFixed(1)}px, ${baseY.toFixed(1)}px) rotate(${rot.toFixed(1)}deg) scale(${isSingleFinal ? 1.48 : 1})`;
+              // Beat 1 bite moves slice slightly toward plate center
+              const biteX = isPedestalSlice ? 0 : baseX * 0.72;
+              const biteY = isPedestalSlice ? -8 : baseY * 0.72;
+
+              const isEating = slice.status === 'eating';
+              const isSharing = slice.status === 'sharing';
+
+              let transformStr = `translate(${baseX.toFixed(1)}px, ${baseY.toFixed(1)}px) rotate(${rot.toFixed(1)}deg) scale(${baseScale})`;
               let opacity = 1;
 
-              if (slice.status === 'eating') {
-                transformStr = `translate(${baseX.toFixed(1)}px, ${(baseY - 12).toFixed(1)}px) rotate(${(rot + 16).toFixed(1)}deg) scale(1.22)`;
-                opacity = 0;
-              } else if (slice.status === 'sharing') {
-                transformStr = `translate(${baseX.toFixed(1)}px, ${(baseY - 170).toFixed(1)}px) rotate(-18deg) scale(0.85)`;
+              if (isSharing) {
+                transformStr = `translate(${baseX.toFixed(1)}px, ${(baseY - 178).toFixed(1)}px) rotate(-14deg) scale(0.84)`;
                 opacity = 0;
               }
 
@@ -719,63 +970,92 @@ export const PhaseShareSlices: React.FC<PhaseShareSlicesProps> = ({
               const stageX = 144 + baseX;
               const stageY = 134 + baseY;
 
+              const sharedStyle: React.CSSProperties = {
+                position: 'absolute',
+                left: '50%',
+                top: '50%',
+                width: 82,
+                height: 82,
+                marginLeft: -41,
+                marginTop: -41,
+                transform: transformStr,
+                opacity,
+                transition: isSharing
+                  ? `transform ${SHARE_FLOAT_MS}ms cubic-bezier(0.22, 1, 0.36, 1), opacity ${SHARE_FLOAT_MS - 50}ms ease`
+                  : 'transform 380ms var(--ease-spring), opacity 260ms ease',
+                zIndex: isEating ? 28 : isPedestalSlice ? 24 : 14,
+                display: 'flex',
+                alignItems: 'center',
+                justifyContent: 'center',
+                ...(isEating
+                  ? {
+                      animation: `sliceChomp ${BITE_DURATION_MS}ms cubic-bezier(0.22, 1, 0.36, 1) forwards`,
+                      ['--tx' as string]: `${baseX.toFixed(1)}px`,
+                      ['--ty' as string]: `${baseY.toFixed(1)}px`,
+                      ['--tx-bite' as string]: `${biteX.toFixed(1)}px`,
+                      ['--ty-bite' as string]: `${biteY.toFixed(1)}px`,
+                      ['--rot' as string]: `${rot.toFixed(1)}deg`,
+                      ['--base-scale' as string]: `${baseScale}`,
+                    }
+                  : {}),
+              };
+
+              const wedgeContent = !isBroken ? (
+                <img
+                  src={spriteSrc}
+                  alt=""
+                  draggable={false}
+                  onError={() => markBroken(spriteSrc)}
+                  style={{
+                    width: '100%',
+                    height: '100%',
+                    objectFit: 'contain',
+                    filter: isPedestalSlice
+                      ? 'drop-shadow(0 14px 20px rgba(255, 107, 0, 0.28))'
+                      : 'drop-shadow(0 6px 10px rgba(24, 24, 27, 0.16))',
+                    pointerEvents: 'none',
+                  }}
+                />
+              ) : (
+                <FallbackSegmentSvg index={slice.spriteIdx} />
+              );
+
+              // CRITICAL: In dilemma mode, render centered last slice inside a non-clickable <div>
+              // so dismissing native share sheet can never touch-through and eat the last slice.
+              if (isPedestalSlice) {
+                return (
+                  <div
+                    key={slice.id}
+                    aria-hidden="true"
+                    style={{
+                      ...sharedStyle,
+                      pointerEvents: 'none',
+                    }}
+                  >
+                    {wedgeContent}
+                  </div>
+                );
+              }
+
+              const isDisabled =
+                slice.status !== 'active' || busyShare || isRevealLocked;
+
               return (
                 <button
                   key={slice.id}
                   type="button"
-                  disabled={slice.status !== 'active' || busyShare}
-                  aria-label={
-                    isSingleFinal
-                      ? 'Последняя долька — нажми, чтобы съесть самому'
-                      : `Долька ${index + 1} — нажми, чтобы съесть`
-                  }
+                  disabled={isDisabled}
+                  aria-label={`Долька ${index + 1} — нажми, чтобы съесть`}
                   onClick={() => {
-                    if (slice.status !== 'active' || busyShare) return;
-                    void handleEatSlice(
-                      slice.id,
-                      stageX,
-                      stageY,
-                      isSingleFinal,
-                    );
+                    if (isDisabled) return;
+                    handleEatSlice(slice.id, stageX, stageY, false);
                   }}
                   style={{
-                    position: 'absolute',
-                    left: '50%',
-                    top: '50%',
-                    width: 82,
-                    height: 82,
-                    marginLeft: -41,
-                    marginTop: -41,
-                    transform: transformStr,
-                    opacity,
-                    transition:
-                      'transform 380ms var(--ease-spring), opacity 260ms ease',
-                    zIndex: isSingleFinal ? 24 : 14,
-                    cursor: 'pointer',
-                    display: 'flex',
-                    alignItems: 'center',
-                    justifyContent: 'center',
+                    ...sharedStyle,
+                    cursor: isDisabled ? 'default' : 'pointer',
                   }}
                 >
-                  {!isBroken ? (
-                    <img
-                      src={spriteSrc}
-                      alt=""
-                      draggable={false}
-                      onError={() => markBroken(spriteSrc)}
-                      style={{
-                        width: '100%',
-                        height: '100%',
-                        objectFit: 'contain',
-                        filter: isSingleFinal
-                          ? 'drop-shadow(0 14px 20px rgba(255, 107, 0, 0.28))'
-                          : 'drop-shadow(0 6px 10px rgba(24, 24, 27, 0.16))',
-                        pointerEvents: 'none',
-                      }}
-                    />
-                  ) : (
-                    <FallbackSegmentSvg index={slice.spriteIdx} />
-                  )}
+                  {wedgeContent}
                 </button>
               );
             })}
@@ -797,76 +1077,258 @@ export const PhaseShareSlices: React.FC<PhaseShareSlicesProps> = ({
                   boxShadow: '0 1px 4px rgba(255, 107, 0, 0.45)',
                   pointerEvents: 'none',
                   zIndex: 35,
-                  animation: 'dropletPop 460ms ease-out forwards',
+                  animation: 'dropletPop 480ms ease-out forwards',
                   ['--dx' as string]: `${d.dx}px`,
                   ['--dy' as string]: `${d.dy}px`,
                 }}
               />
             ))}
 
-            {/* Popping seed flying down from bitten slice toward Ceramic Seed Saucer */}
-            {poppingSeeds.map((pop) => {
-              const meta = SEED_META[pop.rarity];
+            {/* BEAT 2: Center-Plate Hero Seed Showcase */}
+            {activeReveal && activeReveal.stage === 'showcase' && (
+              <div
+                key={`showcase-${activeReveal.id}`}
+                aria-live="polite"
+                style={{
+                  position: 'absolute',
+                  left: '50%',
+                  top: '50%',
+                  transform: 'translate(-50%, -50%)',
+                  zIndex: 45,
+                  pointerEvents: 'none',
+                  display: 'flex',
+                  flexDirection: 'column',
+                  alignItems: 'center',
+                  justifyContent: 'center',
+                }}
+              >
+                {activeReveal.rarity === 'none' ? (
+                  <div
+                    style={{
+                      padding: '10px 16px',
+                      borderRadius: 999,
+                      background:
+                        'linear-gradient(135deg, rgba(255, 252, 245, 0.98) 0%, rgba(255, 237, 213, 0.96) 100%)',
+                      border: '1.5px solid rgba(255, 148, 41, 0.48)',
+                      boxShadow:
+                        '0 10px 26px rgba(255, 107, 0, 0.2), inset 0 1px 0 rgba(255,255,255,0.95)',
+                      color: '#9A3412',
+                      fontSize: 13.5,
+                      fontWeight: 800,
+                      whiteSpace: 'nowrap',
+                      animation: 'noneBadgePulse 650ms ease-in-out both',
+                    }}
+                  >
+                    Сочная! Без косточек
+                  </div>
+                ) : (
+                  (() => {
+                    const meta = SEED_META[activeReveal.rarity];
+                    const isSilver = activeReveal.rarity === 'silver';
+                    const isGold = activeReveal.rarity === 'gold';
+                    const isLegendary = activeReveal.rarity === 'legendary';
+                    return (
+                      <div
+                        style={{
+                          position: 'relative',
+                          display: 'flex',
+                          flexDirection: 'column',
+                          alignItems: 'center',
+                          gap: 8,
+                          animation:
+                            'showcasePopIn 320ms cubic-bezier(0.22, 1, 0.36, 1) both',
+                        }}
+                      >
+                        {/* Rarity Halo / Radiant Rays behind Medallion */}
+                        {isSilver && (
+                          <div
+                            aria-hidden="true"
+                            style={{
+                              position: 'absolute',
+                              top: -18,
+                              width: meta.medallionSize + 36,
+                              height: meta.medallionSize + 36,
+                              borderRadius: '50%',
+                              background:
+                                'radial-gradient(circle, rgba(226, 232, 240, 0.78) 0%, rgba(148, 163, 184, 0.32) 52%, transparent 72%)',
+                              border: '1.5px solid rgba(203, 213, 225, 0.65)',
+                              animation: 'haloPulse 1.2s ease-in-out infinite',
+                            }}
+                          />
+                        )}
+                        {isGold && (
+                          <div
+                            aria-hidden="true"
+                            style={{
+                              position: 'absolute',
+                              top: -32,
+                              width: meta.medallionSize + 64,
+                              height: meta.medallionSize + 64,
+                              borderRadius: '50%',
+                              background:
+                                'repeating-conic-gradient(from 0deg, rgba(255, 206, 68, 0.45) 0deg 14deg, transparent 14deg 30deg)',
+                              WebkitMaskImage:
+                                'radial-gradient(circle, rgba(0,0,0,0.95) 26%, transparent 72%)',
+                              maskImage:
+                                'radial-gradient(circle, rgba(0,0,0,0.95) 26%, transparent 72%)',
+                              animation: 'raysSpin 5.5s linear infinite',
+                            }}
+                          />
+                        )}
+                        {isLegendary && (
+                          <>
+                            <div
+                              aria-hidden="true"
+                              style={{
+                                position: 'absolute',
+                                top: -38,
+                                width: meta.medallionSize + 76,
+                                height: meta.medallionSize + 76,
+                                borderRadius: '50%',
+                                background:
+                                  'repeating-conic-gradient(from 0deg, rgba(255, 196, 61, 0.56) 0deg 12deg, rgba(255, 107, 0, 0.34) 12deg 20deg, rgba(167, 139, 250, 0.34) 20deg 28deg, transparent 28deg 36deg)',
+                                WebkitMaskImage:
+                                  'radial-gradient(circle, rgba(0,0,0,1) 28%, transparent 74%)',
+                                maskImage:
+                                  'radial-gradient(circle, rgba(0,0,0,1) 28%, transparent 74%)',
+                                animation: 'raysSpin 4.2s linear infinite',
+                              }}
+                            />
+                            <div
+                              aria-hidden="true"
+                              style={{
+                                position: 'absolute',
+                                top: -14,
+                                width: meta.medallionSize + 28,
+                                height: meta.medallionSize + 28,
+                                borderRadius: '50%',
+                                background:
+                                  'radial-gradient(circle, rgba(255, 240, 196, 0.72) 0%, rgba(255, 138, 0, 0.28) 58%, transparent 76%)',
+                                animation: 'haloPulse 1.1s ease-in-out infinite',
+                              }}
+                            />
+                          </>
+                        )}
+
+                        {/* Ceramic Hero Medallion */}
+                        <div
+                          style={{
+                            position: 'relative',
+                            width: meta.medallionSize,
+                            height: meta.medallionSize,
+                            borderRadius: '50%',
+                            background: isLegendary
+                              ? 'radial-gradient(circle at 32% 28%, #FFFFFF 0%, #FFF5E0 62%, #FFE0B2 100%)'
+                              : isGold
+                                ? 'radial-gradient(circle at 32% 28%, #FFFFFF 0%, #FFFBEB 65%, #FEF08A 100%)'
+                                : isSilver
+                                  ? 'radial-gradient(circle at 32% 28%, #FFFFFF 0%, #F8FAFC 65%, #E2E8F0 100%)'
+                                  : 'radial-gradient(circle at 32% 28%, #FFFFFF 0%, #FAF5EC 70%, #EFE5D5 100%)',
+                            border: `2.5px solid ${meta.border}`,
+                            boxShadow: `0 12px 28px ${meta.glow}, inset 0 2px 6px rgba(255,255,255,0.95)`,
+                            display: 'flex',
+                            alignItems: 'center',
+                            justifyContent: 'center',
+                            zIndex: 2,
+                          }}
+                        >
+                          <SeedIcon
+                            rarity={activeReveal.rarity}
+                            size={meta.iconSize}
+                            broken={Boolean(brokenAssets[meta.assetUrl])}
+                            onBroken={() => markBroken(meta.assetUrl)}
+                          />
+                        </div>
+
+                        {/* Crisp Rarity Pill */}
+                        <div
+                          style={{
+                            position: 'relative',
+                            zIndex: 3,
+                            display: 'inline-flex',
+                            alignItems: 'center',
+                            gap: 5,
+                            padding: '5px 12px',
+                            borderRadius: 999,
+                            background: isLegendary
+                              ? 'linear-gradient(135deg, #FF7A00 0%, #EA580C 100%)'
+                              : isGold
+                                ? 'linear-gradient(135deg, #F59E0B 0%, #D97706 100%)'
+                                : isSilver
+                                  ? 'linear-gradient(135deg, #64748B 0%, #475569 100%)'
+                                  : 'rgba(255, 255, 255, 0.96)',
+                            border:
+                              meta.tickets > 0
+                                ? '1.5px solid rgba(255, 255, 255, 0.88)'
+                                : `1.5px solid ${meta.border}`,
+                            color: meta.tickets > 0 ? '#FFFFFF' : meta.accent,
+                            fontSize: 11.5,
+                            fontWeight: 800,
+                            letterSpacing: '0.03em',
+                            whiteSpace: 'nowrap',
+                            boxShadow:
+                              meta.tickets > 0
+                                ? `0 8px 20px ${meta.glow}`
+                                : '0 6px 16px rgba(24, 24, 27, 0.12)',
+                          }}
+                        >
+                          {meta.tickets > 0 && <TicketIcon size={13} />}
+                          <span>{meta.pillText}</span>
+                        </div>
+                      </div>
+                    );
+                  })()
+                )}
+              </div>
+            )}
+
+            {/* BEAT 3: Center-Plate Medallion Shrinking & Gliding into Блюдце для косточек */}
+            {flyingSeeds.map((fly) => {
+              const meta = SEED_META[fly.rarity];
               return (
                 <div
-                  key={pop.id}
+                  key={`fly-${fly.id}`}
                   aria-hidden="true"
                   style={{
                     position: 'absolute',
-                    left: pop.startX,
-                    top: pop.startY,
-                    zIndex: 42,
+                    left: '50%',
+                    top: '50%',
+                    zIndex: 48,
                     pointerEvents: 'none',
                     display: 'flex',
-                    flexDirection: 'column',
                     alignItems: 'center',
-                    animation: 'seedPopToSaucer 700ms cubic-bezier(0.22, 1, 0.36, 1) forwards',
+                    justifyContent: 'center',
+                    animation: `medallionFlyToSaucer ${FLY_DURATION_MS}ms cubic-bezier(0.32, 0.08, 0.24, 1) forwards`,
+                    ['--fly-x' as string]: `${meta.saucerOffsetX}px`,
+                    ['--fly-y' as string]: '228px',
                   }}
                 >
                   <div
                     style={{
-                      width: 38,
-                      height: 38,
+                      width: meta.medallionSize,
+                      height: meta.medallionSize,
                       borderRadius: '50%',
-                      backgroundColor: '#FFFFFF',
-                      border: `2px solid ${meta.border}`,
-                      boxShadow: `0 6px 18px ${meta.glow}`,
+                      background: '#FFFFFF',
+                      border: `2.5px solid ${meta.border}`,
+                      boxShadow: `0 10px 24px ${meta.glow}`,
                       display: 'flex',
                       alignItems: 'center',
                       justifyContent: 'center',
-                      padding: 4,
                     }}
                   >
                     <SeedIcon
-                      rarity={pop.rarity}
-                      size={26}
+                      rarity={fly.rarity}
+                      size={meta.iconSize}
                       broken={Boolean(brokenAssets[meta.assetUrl])}
                       onBroken={() => markBroken(meta.assetUrl)}
                     />
                   </div>
-                  {pop.tickets > 0 && (
-                    <span
-                      style={{
-                        marginTop: 2,
-                        padding: '1px 7px',
-                        borderRadius: 999,
-                        backgroundColor: 'var(--citrus-primary)',
-                        color: '#FFFFFF',
-                        fontSize: 11,
-                        fontWeight: 800,
-                        boxShadow: '0 4px 10px rgba(255, 107, 0, 0.35)',
-                        whiteSpace: 'nowrap',
-                      }}
-                    >
-                      +{pop.tickets}
-                    </span>
-                  )}
                 </div>
               );
             })}
           </div>
 
-          {/* Live Discovery Banner (always reserves height so dish doesn't jump) */}
+          {/* Live Status / Celebratory Share Banner (reserves height so dish never jumps) */}
           <div
             style={{
               minHeight: 34,
@@ -875,47 +1337,27 @@ export const PhaseShareSlices: React.FC<PhaseShareSlicesProps> = ({
               justifyContent: 'center',
             }}
           >
-            {banner ? (
+            {lastSliceOutcome === 'shared' ? (
               <div
-                key={banner.id}
                 style={{
                   display: 'inline-flex',
                   alignItems: 'center',
-                  gap: 8,
+                  gap: 7,
                   padding: '6px 14px',
                   borderRadius: 999,
                   background:
-                    banner.rarity === 'none'
-                      ? 'rgba(255, 255, 255, 0.84)'
-                      : SEED_META[banner.rarity].bg,
-                  border: `1px solid ${
-                    banner.rarity === 'none'
-                      ? 'rgba(24, 24, 27, 0.1)'
-                      : SEED_META[banner.rarity].border
-                  }`,
-                  color:
-                    banner.rarity === 'none'
-                      ? 'var(--ink-primary)'
-                      : SEED_META[banner.rarity].accent,
-                  fontSize: 13,
+                    'linear-gradient(135deg, rgba(31, 110, 67, 0.14) 0%, rgba(255, 196, 61, 0.22) 100%)',
+                  border: '1.5px solid rgba(31, 110, 67, 0.35)',
+                  color: 'var(--leaf-green)',
+                  fontSize: 12,
                   fontWeight: 800,
-                  boxShadow: '0 6px 16px rgba(24, 24, 27, 0.06)',
+                  letterSpacing: '0.02em',
+                  boxShadow: '0 6px 16px rgba(31, 110, 67, 0.12)',
                   animation: 'bannerPop 280ms var(--ease-spring) both',
                 }}
               >
-                {banner.rarity !== 'none' &&
-                  (() => {
-                    const meta = SEED_META[banner.rarity];
-                    return (
-                      <SeedIcon
-                        rarity={banner.rarity}
-                        size={18}
-                        broken={Boolean(brokenAssets[meta.assetUrl])}
-                        onBroken={() => markBroken(meta.assetUrl)}
-                      />
-                    );
-                  })()}
-                <span>{banner.label}</span>
+                <TicketIcon size={14} />
+                <span>ДОЛЬКА ОТПРАВЛЕНА ДРУГУ! +2 БИЛЕТА</span>
               </div>
             ) : (
               <div
@@ -923,7 +1365,8 @@ export const PhaseShareSlices: React.FC<PhaseShareSlicesProps> = ({
                   fontSize: 12,
                   fontWeight: 600,
                   color: 'var(--ink-muted)',
-                  opacity: 0.85,
+                  opacity: 0.86,
+                  textAlign: 'center',
                 }}
               >
                 Серебряные, золотые и легендарные косточки дают билеты
@@ -1003,8 +1446,8 @@ export const PhaseShareSlices: React.FC<PhaseShareSlicesProps> = ({
                       border: `1px solid ${
                         count > 0 ? meta.border : 'rgba(24, 24, 27, 0.06)'
                       }`,
-                      transform: isPulsing ? 'scale(1.08)' : 'scale(1)',
-                      boxShadow: isPulsing ? `0 0 14px ${meta.glow}` : 'none',
+                      transform: isPulsing ? 'scale(1.1)' : 'scale(1)',
+                      boxShadow: isPulsing ? `0 0 16px ${meta.glow}` : 'none',
                       transition:
                         'transform 260ms var(--ease-spring), background-color 220ms ease, box-shadow 240ms ease',
                     }}
@@ -1077,29 +1520,10 @@ export const PhaseShareSlices: React.FC<PhaseShareSlicesProps> = ({
               fontWeight: 800,
             }}
           >
-            <svg width="15" height="15" viewBox="0 0 24 24" fill="none" aria-hidden="true">
-              <path
-                d="M3 8.5A2.5 2.5 0 015.5 6h13A2.5 2.5 0 0121 8.5V10a2 2 0 100 4v1.5a2.5 2.5 0 01-2.5 2.5h-13A2.5 2.5 0 013 15.5V14a2 2 0 100-4V8.5z"
-                stroke="currentColor"
-                strokeWidth="2"
-                strokeLinejoin="round"
-              />
-              <path
-                d="M9.5 6.5v11"
-                stroke="currentColor"
-                strokeWidth="1.7"
-                strokeDasharray="2 2.5"
-                strokeLinecap="round"
-              />
-            </svg>
+            <TicketIcon size={15} />
             <span>
-              +{ticketsFromFruit} билет
-              {ticketsFromFruit === 1
-                ? ''
-                : ticketsFromFruit >= 2 && ticketsFromFruit <= 4
-                  ? 'а'
-                  : 'ов'}{' '}
-              за этот мандарин
+              +{ticketsFromFruit} {formatTicketsWord(ticketsFromFruit)} за этот
+              мандарин
             </span>
           </div>
 
@@ -1197,13 +1621,17 @@ export const PhaseShareSlices: React.FC<PhaseShareSlicesProps> = ({
           </div>
 
           <div
+            className="tabular-nums"
             style={{
               fontSize: 12,
               fontWeight: 600,
               color: 'var(--ink-muted)',
+              textAlign: 'center',
             }}
           >
-            Съедено долек: {eatenCount} · Всего билетов: {stats.ticketsTotal}
+            {lastSliceOutcome === 'shared'
+              ? `Съедено долек: ${eatenCount} · Подарена: 1 · Всего билетов: ${stats.ticketsTotal}`
+              : `Съедено долек: ${eatenCount} · Всего билетов: ${stats.ticketsTotal}`}
           </div>
         </div>
       )}
@@ -1223,7 +1651,7 @@ export const PhaseShareSlices: React.FC<PhaseShareSlicesProps> = ({
           <>
             <button
               type="button"
-              disabled={busyShare}
+              disabled={busyShare || lastSliceOutcome !== null}
               onClick={() => void handleShareLastSlice()}
               style={{
                 width: '100%',
@@ -1235,6 +1663,7 @@ export const PhaseShareSlices: React.FC<PhaseShareSlicesProps> = ({
                 fontWeight: 800,
                 letterSpacing: '0.01em',
                 boxShadow: '0 10px 24px rgba(255, 107, 0, 0.3)',
+                opacity: lastSliceOutcome !== null ? 0.62 : 1,
                 display: 'inline-flex',
                 alignItems: 'center',
                 justifyContent: 'center',
@@ -1242,11 +1671,18 @@ export const PhaseShareSlices: React.FC<PhaseShareSlicesProps> = ({
               }}
             >
               <span>
-                {busyShare ? 'Готовим дольку...' : 'Поделиться долькой'}
+                {busyShare
+                  ? 'Готовим дольку...'
+                  : lastSliceOutcome === 'shared'
+                    ? 'Долька отправлена!'
+                    : 'Поделиться долькой'}
               </span>
-              {!busyShare && (
+              {!busyShare && lastSliceOutcome === null && (
                 <span
                   style={{
+                    display: 'inline-flex',
+                    alignItems: 'center',
+                    gap: 4,
                     fontSize: 12,
                     fontWeight: 800,
                     padding: '2px 8px',
@@ -1254,18 +1690,20 @@ export const PhaseShareSlices: React.FC<PhaseShareSlicesProps> = ({
                     backgroundColor: 'rgba(255, 255, 255, 0.22)',
                   }}
                 >
-                  +2 билета
+                  <TicketIcon size={12} />
+                  <span>+2 билета</span>
                 </span>
               )}
             </button>
 
             <button
               type="button"
-              disabled={busyShare}
+              disabled={busyShare || lastSliceOutcome !== null}
               onClick={() => {
+                if (busyShare || lastSliceOutcome !== null) return;
                 const last = activeSlices[0];
                 if (!last) return;
-                void handleEatSlice(last.id, 144, 130, true);
+                handleEatSlice(last.id, 144, 130, true);
               }}
               style={{
                 width: '100%',
@@ -1279,6 +1717,7 @@ export const PhaseShareSlices: React.FC<PhaseShareSlicesProps> = ({
                 fontSize: 15.5,
                 fontWeight: 800,
                 letterSpacing: '0.01em',
+                opacity: lastSliceOutcome !== null ? 0.55 : 1,
               }}
             >
               Съесть самому
@@ -1403,6 +1842,110 @@ export const PhaseShareSlices: React.FC<PhaseShareSlicesProps> = ({
       </div>
 
       <style>{`
+        @keyframes firstSliceRingPulse {
+          0%, 100% {
+            transform: translate(-50%, -50%) scale(0.94);
+            opacity: 0.72;
+          }
+          50% {
+            transform: translate(-50%, -50%) scale(1.06);
+            opacity: 1;
+          }
+        }
+        @keyframes firstTapRipple {
+          0% {
+            transform: translate(-50%, -50%) scale(0.8);
+            opacity: 0.78;
+          }
+          100% {
+            transform: translate(-50%, -50%) scale(1.68);
+            opacity: 0;
+          }
+        }
+        @keyframes cueFloat {
+          0%, 100% {
+            transform: translateY(0);
+          }
+          50% {
+            transform: translateY(-4px);
+          }
+        }
+        @keyframes sliceChomp {
+          0% {
+            opacity: 1;
+            transform: translate(var(--tx), var(--ty)) rotate(var(--rot)) scale(var(--base-scale));
+          }
+          36% {
+            opacity: 1;
+            transform: translate(var(--tx-bite), var(--ty-bite)) rotate(calc(var(--rot) + 6deg)) scale(1.24);
+          }
+          62% {
+            opacity: 0.92;
+            transform: translate(var(--tx-bite), var(--ty-bite)) rotate(calc(var(--rot) + 12deg)) scaleX(1.28) scaleY(0.82);
+          }
+          100% {
+            opacity: 0;
+            transform: translate(var(--tx-bite), var(--ty-bite)) rotate(calc(var(--rot) + 18deg)) scale(0.55);
+          }
+        }
+        @keyframes showcasePopIn {
+          0% {
+            opacity: 0;
+            transform: scale(0.58) translateY(8px);
+          }
+          68% {
+            opacity: 1;
+            transform: scale(1.06) translateY(0);
+          }
+          100% {
+            opacity: 1;
+            transform: scale(1) translateY(0);
+          }
+        }
+        @keyframes noneBadgePulse {
+          0% {
+            opacity: 0;
+            transform: scale(0.82);
+          }
+          28% {
+            opacity: 1;
+            transform: scale(1.04);
+          }
+          75% {
+            opacity: 1;
+            transform: scale(1);
+          }
+          100% {
+            opacity: 0.92;
+            transform: scale(0.98);
+          }
+        }
+        @keyframes raysSpin {
+          from {
+            transform: rotate(0deg);
+          }
+          to {
+            transform: rotate(360deg);
+          }
+        }
+        @keyframes medallionFlyToSaucer {
+          0% {
+            opacity: 1;
+            transform: translate(-50%, -50%) scale(1);
+          }
+          24% {
+            opacity: 1;
+            transform: translate(calc(-50% + var(--fly-x) * 0.25), calc(-50% - 14px)) scale(0.92);
+          }
+          82% {
+            opacity: 0.96;
+            transform: translate(calc(-50% + var(--fly-x)), calc(-50% + var(--fly-y))) scale(0.48);
+          }
+          100% {
+            opacity: 0;
+            transform: translate(calc(-50% + var(--fly-x)), calc(-50% + var(--fly-y) + 8px)) scale(0.45);
+          }
+        }
         @keyframes dropletPop {
           0% {
             opacity: 1;
@@ -1411,24 +1954,6 @@ export const PhaseShareSlices: React.FC<PhaseShareSlicesProps> = ({
           100% {
             opacity: 0;
             transform: translate(calc(-50% + var(--dx)), calc(-50% + var(--dy))) scale(1.15);
-          }
-        }
-        @keyframes seedPopToSaucer {
-          0% {
-            opacity: 0;
-            transform: translate(-50%, -50%) scale(0.45);
-          }
-          24% {
-            opacity: 1;
-            transform: translate(-50%, -84%) scale(1.15);
-          }
-          75% {
-            opacity: 1;
-            transform: translate(-50%, 62px) scale(0.95);
-          }
-          100% {
-            opacity: 0;
-            transform: translate(-50%, 118px) scale(0.55);
           }
         }
         @keyframes bannerPop {
@@ -1476,6 +2001,31 @@ export const PhaseShareSlices: React.FC<PhaseShareSlicesProps> = ({
     </section>
   );
 };
+
+const TicketIcon: React.FC<{ size?: number }> = ({ size = 14 }) => (
+  <svg
+    width={size}
+    height={size}
+    viewBox="0 0 24 24"
+    fill="none"
+    aria-hidden="true"
+    style={{ flexShrink: 0 }}
+  >
+    <path
+      d="M3 8.5A2.5 2.5 0 015.5 6h13A2.5 2.5 0 0121 8.5V10a2 2 0 100 4v1.5a2.5 2.5 0 01-2.5 2.5h-13A2.5 2.5 0 013 15.5V14a2 2 0 100-4V8.5z"
+      stroke="currentColor"
+      strokeWidth="2"
+      strokeLinejoin="round"
+    />
+    <path
+      d="M9.5 6.5v11"
+      stroke="currentColor"
+      strokeWidth="1.7"
+      strokeDasharray="2 2.5"
+      strokeLinecap="round"
+    />
+  </svg>
+);
 
 const SeedIcon: React.FC<{
   rarity: Exclude<SeedRarity, 'none'>;

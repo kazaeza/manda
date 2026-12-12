@@ -3,17 +3,26 @@ import { soundEngine } from '../audio/soundEngine';
 import * as maxBridge from '../bridge/maxBridge';
 import { OilParticlePool } from '../engine/oilParticles';
 import {
-  ActivePeelRibbon,
-  MIN_VISIBLE_PEEL_SPAN,
-  SPIRAL_TURNS,
-  evaluateSpiral,
-  getTotalSpiralArcLength,
-  renderDetachedRibbons,
-  updateDetachedRibbons,
-  type DeskLayout,
-  type DetachedRibbon,
-  type RibbonTextures,
-} from '../engine/peelRibbon';
+  PETAL_0_BASE_ANGLE,
+  PETAL_COUNT,
+  PETAL_FLICK_PROGRESS,
+  PETAL_FLICK_SPEED_PX_S,
+  PETAL_PULL_DISTANCE_RATIO,
+  PETAL_SNAP_PROGRESS,
+  createDetachedPeelChunk,
+  createInitialPetals,
+  getPetalCreaseCenter,
+  pickPetalForDrag,
+  renderActivePetalFlaps,
+  renderDetachedPeelChunks,
+  renderUnpeeledRindLayer,
+  stepPetalsSpring,
+  updateDetachedPeelChunks,
+  type DetachedPeelChunk,
+  type PeelPetal,
+  type PeelTextures,
+  type PetalStageLayout,
+} from '../engine/peelPetals';
 import {
   ASSET_URLS,
   getCachedImage,
@@ -22,29 +31,20 @@ import {
   loadImage,
   type StageMetrics,
 } from '../engine/sceneLayout';
-import { raggedCitrusOffset } from '../engine/simplexNoise';
 import type { PhaseIdleAndPeelProps } from '../types/game';
 
-const MAGNETIC_CAPTURE_RADIUS = 92;
-const PEEL_BREAK_MIN_SPAN = 0.035;
-const HAPTIC_TICK_STEP_T = 0.065;
-const POP_OFF_START_T = 0.92;
-const POP_OFF_AUTO_SNAP_T = 0.955;
 const PEEL_AUDIO_PAUSE_DECAY_MS = 120;
 const OIL_MIST_AUDIO_SPEED_PX_S = 380;
 const OIL_MIST_AUDIO_COOLDOWN_MS = 520;
 const ENTRANCE_DURATION_MS = 420;
-const OUTRO_GLIDE_START_MS = 420;
-const OUTRO_TOTAL_MS = 750;
+const OUTRO_GLIDE_START_MS = 380;
+const OUTRO_TOTAL_MS = 750; // 380ms hold + 370ms glide
 const STEM_SNAP_DY_THRESHOLD = -38;
 const QUICK_TAP_MAX_MS = 220;
 const QUICK_TAP_MAX_DIST = 10;
 const AUTO_SNAP_DURATION_MS = 260;
 const STEM_HINT_DELAY_MS = 0;
-const PEEL_COMPLETE_T = 0.99;
 const PEEL_DRAG_THRESHOLD_PX = 6;
-const MAX_PEEL_DT_PER_EVENT = 0.032;
-const MIN_ANGULAR_RADIUS_RATIO = 0.38;
 
 interface HapticRipple {
   id: number;
@@ -58,7 +58,6 @@ interface StemPhysicsState {
   pullDx: number;
   pullDy: number;
   autoSnapElapsed: number;
-  // Ballistic flight state
   x: number;
   y: number;
   startX: number;
@@ -82,11 +81,15 @@ interface SquishState {
 }
 
 interface SvgOverlayState {
-  handleX: number;
-  handleY: number;
-  handleAngleDeg: number;
   stemHintX: number;
   stemHintY: number;
+  petal0RingX: number;
+  petal0RingY: number;
+  petal0ArrowEndX: number;
+  petal0ArrowEndY: number;
+  petal0PillX: number;
+  petal0PillY: number;
+  petal0AngleDeg: number;
   visible: boolean;
 }
 
@@ -274,34 +277,6 @@ function drawFallbackStem(
   ctx.restore();
 }
 
-/**
- * Draws a ragged simplex-noise polygon stamp on the offscreen peel canvas.
- */
-function traceRaggedBrush(
-  ctx: CanvasRenderingContext2D,
-  x: number,
-  y: number,
-  baseRadius: number,
-  noiseSeed: number,
-  amplitude: number,
-): void {
-  const segments = 20;
-  ctx.beginPath();
-  for (let i = 0; i <= segments; i++) {
-    const a = (i / segments) * Math.PI * 2;
-    const offset = raggedCitrusOffset(noiseSeed + i * 0.65, amplitude);
-    const r = Math.max(4, baseRadius + offset);
-    const px = x + Math.cos(a) * r;
-    const py = y + Math.sin(a) * r;
-    if (i === 0) {
-      ctx.moveTo(px, py);
-    } else {
-      ctx.lineTo(px, py);
-    }
-  }
-  ctx.closePath();
-}
-
 export const PhaseIdleAndPeel: React.FC<PhaseIdleAndPeelProps> = ({
   phase,
   onStemSnapped,
@@ -319,31 +294,30 @@ export const PhaseIdleAndPeel: React.FC<PhaseIdleAndPeelProps> = ({
   const phaseRef = useRef<'IDLE_STEM' | 'PEELING_SPIRAL'>(phase);
   phaseRef.current = phase;
 
-  // React UI state (kept lean: only updates on integer % change or discrete events)
+  // React UI state (kept lean: updates only on integer % or discrete events)
   const [peelPercent, setPeelPercent] = useState(0);
-  const [idealSpiral, setIdealSpiral] = useState(true);
+  const [detachedCount, setDetachedCount] = useState(0);
   const [showStemHint, setShowStemHint] = useState(phase === 'IDLE_STEM');
   const [isPeelDragging, setIsPeelDragging] = useState(false);
+  const [onboardingDismissed, setOnboardingDismissed] = useState(false);
   const [isOutroGliding, setIsOutroGliding] = useState(false);
   const [ripples, setRipples] = useState<HapticRipple[]>([]);
   const [svgOverlay, setSvgOverlay] = useState<SvgOverlayState>({
-    handleX: 0,
-    handleY: 0,
-    handleAngleDeg: 0,
     stemHintX: 0,
     stemHintY: 0,
+    petal0RingX: 0,
+    petal0RingY: 0,
+    petal0ArrowEndX: 0,
+    petal0ArrowEndY: 0,
+    petal0PillX: 0,
+    petal0PillY: 0,
+    petal0AngleDeg: -60,
     visible: false,
   });
 
   // Mutable engine refs (zero React re-renders during 60fps loop)
   const metricsRef = useRef<StageMetrics>(getStageMetrics(360, 520));
   const offscreenPeelRef = useRef<HTMLCanvasElement | null>(null);
-  const offscreenBuiltSizeRef = useRef<{ w: number; h: number; dpr: number; hasImg: boolean }>({
-    w: 0,
-    h: 0,
-    dpr: 1,
-    hasImg: false,
-  });
 
   const imagesRef = useRef<{
     wholePeel: HTMLImageElement | null;
@@ -359,7 +333,7 @@ export const PhaseIdleAndPeel: React.FC<PhaseIdleAndPeelProps> = ({
     peelInner: getCachedImage(ASSET_URLS.peelInner) ?? null,
   });
 
-  const texturesRef = useRef<RibbonTextures>({
+  const texturesRef = useRef<PeelTextures>({
     outerImg: null,
     innerImg: null,
     outerPattern: null,
@@ -393,17 +367,16 @@ export const PhaseIdleAndPeel: React.FC<PhaseIdleAndPeelProps> = ({
     scale: phase === 'PEELING_SPIRAL' ? 0.62 : 1,
   });
 
-  // Peel progress & physics refs
-  const peelTRef = useRef(0);
-  const segmentStartTRef = useRef(0);
-  const idealSpiralRef = useRef(true);
+  // 6-Petal analytical peel state refs
+  const petalsRef = useRef<PeelPetal[]>(createInitialPetals());
+  const activePetalIdRef = useRef<number | null>(null);
+  const detachedChunksRef = useRef<DetachedPeelChunk[]>([]);
+  const detachedCountRef = useRef(0);
+  const abortCountRef = useRef(0);
   const peelStartMsRef = useRef<number>(0);
   const peelCompletedRef = useRef(false);
-  const popOffFinishingRef = useRef(false);
-  const lastHapticTickTRef = useRef(0);
   const lastForwardProgressMsRef = useRef(0);
   const lastOilAudioMsRef = useRef(-1000);
-  const detachSlotCounterRef = useRef(0);
   const completeTimeoutRef = useRef<number | null>(null);
 
   // Tactile fruit micro-recoil while gripping/peeling
@@ -415,15 +388,13 @@ export const PhaseIdleAndPeel: React.FC<PhaseIdleAndPeelProps> = ({
     scaleY: 1,
   });
 
-  // Choreographed entrance (420ms) & Phase 1 -> Phase 2 outro (750ms)
+  // Choreographed entrance (420ms) & Phase 1 -> Phase 2 outro (380ms hold + 370ms glide = 750ms)
   const entranceActiveRef = useRef(phase === 'IDLE_STEM');
   const entranceElapsedMsRef = useRef(0);
   const outroActiveRef = useRef(false);
   const outroElapsedMsRef = useRef(0);
   const outroGlideTriggeredRef = useRef(false);
 
-  const activeRibbonRef = useRef<ActivePeelRibbon>(new ActivePeelRibbon());
-  const detachedRibbonsRef = useRef<DetachedRibbon[]>([]);
   const oilPoolRef = useRef<OilParticlePool>(new OilParticlePool());
 
   // Pointer interaction state
@@ -438,6 +409,7 @@ export const PhaseIdleAndPeel: React.FC<PhaseIdleAndPeelProps> = ({
     lastMoveMs: number;
     maxMoveDist: number;
     smoothedSpeed: number;
+    smoothedOutwardSpeed: number;
     dragActivated: boolean;
   }>({
     id: null,
@@ -450,6 +422,7 @@ export const PhaseIdleAndPeel: React.FC<PhaseIdleAndPeelProps> = ({
     lastMoveMs: 0,
     maxMoveDist: 0,
     smoothedSpeed: 0,
+    smoothedOutwardSpeed: 0,
     dragActivated: false,
   });
 
@@ -457,7 +430,7 @@ export const PhaseIdleAndPeel: React.FC<PhaseIdleAndPeelProps> = ({
   const stemHintShownRef = useRef(phase === 'IDLE_STEM');
   const rippleCounterRef = useRef(0);
 
-  const spawnRipple = (x: number, y: number, color = '#2463EB') => {
+  const spawnRipple = (x: number, y: number, color = '#FF6B00') => {
     const id = ++rippleCounterRef.current;
     setRipples((prev) => [...prev.slice(-4), { id, x, y, color }]);
     window.setTimeout(() => {
@@ -477,124 +450,48 @@ export const PhaseIdleAndPeel: React.FC<PhaseIdleAndPeelProps> = ({
     return { crownX, crownY, deskX, deskY };
   };
 
-  /**
-   * Stamps a ragged simplex-noise peel erasure step onto the offscreen peel canvas,
-   * leaving a 4-6px creamy #F5EFE4 inner pith rim along the fresh tear boundary.
-   */
-  const erasePeelStepOnOffscreen = (
-    tVal: number,
-    m: StageMetrics,
-  ): void => {
-    const offscreen = offscreenPeelRef.current;
-    if (!offscreen) return;
-    const octx = offscreen.getContext('2d');
-    if (!octx) return;
-
-    const r = m.fruitDiameter * 0.5;
-    const pt = evaluateSpiral(tVal, m.fruitCenterX, m.fruitCenterY, r);
-    // Brush radius tailored for generous 1.85-turn spiral so every pass uncovers big juicy swaths with zero slivers
-    const eraseRadius = Math.max(30, r * 0.34);
-    const pithRimWidth = 4.5; // 4.5px #F5EFE4 creamy inner pith cut rim
-    const noiseSeed = tVal * 95;
-
-    // Trail the eraser slightly behind P(t) along -tangent so p[0] of the Verlet ribbon
-    // and the cobalt drag handle sit right on the fresh #F5EFE4 orange rind tear lip
-    // instead of floating inside already-peeled pulp!
-    const finishEase = 1 - clamp((tVal - 0.92) / 0.08, 0, 1);
-    const trailDist = eraseRadius * 0.78 * finishEase;
-    const eraseX = pt.x - pt.tx * trailDist;
-    const eraseY = pt.y - pt.ty * trailDist;
-
-    octx.save();
-    octx.setTransform(m.dpr, 0, 0, m.dpr, 0, 0);
-
-    // 1) Paint creamy #F5EFE4 inner pith rim onto existing peel pixels only (source-atop)
-    octx.globalCompositeOperation = 'source-atop';
-    octx.fillStyle = '#F5EFE4';
-    traceRaggedBrush(octx, eraseX, eraseY, eraseRadius + pithRimWidth, noiseSeed, 4.4);
-    octx.fill();
-
-    // 2) Punch out the peeled swath with ragged simplex-noise edge (destination-out)
-    octx.globalCompositeOperation = 'destination-out';
-    octx.fillStyle = '#000000';
-    traceRaggedBrush(octx, eraseX, eraseY, eraseRadius, noiseSeed + 0.35, 3.8);
-    octx.fill();
-
-    octx.restore();
-  };
+  const getStageLayout = (m: StageMetrics): PetalStageLayout => ({
+    fruitCenterX: m.fruitCenterX,
+    fruitCenterY: m.fruitCenterY,
+    fruitRadius: m.fruitDiameter * 0.5,
+    stageWidth: m.width,
+    stageHeight: m.height,
+  });
 
   /**
-   * Rebuilds the offscreen Layer 2 peel canvas (on resize, phase reset, or when wholePeel loads)
-   * and replays any existing peel progress [0..t].
-   */
-  const rebuildOffscreenPeel = (m: StageMetrics): void => {
-    let off = offscreenPeelRef.current;
-    if (!off) {
-      off = document.createElement('canvas');
-      offscreenPeelRef.current = off;
-    }
-
-    const pixelW = Math.max(1, Math.round(m.width * m.dpr));
-    const pixelH = Math.max(1, Math.round(m.height * m.dpr));
-    off.width = pixelW;
-    off.height = pixelH;
-
-    const octx = off.getContext('2d');
-    if (!octx) return;
-
-    octx.save();
-    octx.setTransform(m.dpr, 0, 0, m.dpr, 0, 0);
-    octx.clearRect(0, 0, m.width, m.height);
-
-    const wholeImg = imagesRef.current.wholePeel;
-    if (wholeImg && wholeImg.complete && wholeImg.naturalWidth > 0) {
-      const drawSize = getSpriteDrawSize(m.fruitDiameter);
-      octx.drawImage(
-        wholeImg,
-        m.fruitCenterX - drawSize * 0.5,
-        m.fruitCenterY - drawSize * 0.5,
-        drawSize,
-        drawSize,
-      );
-      offscreenBuiltSizeRef.current = { w: m.width, h: m.height, dpr: m.dpr, hasImg: true };
-    } else {
-      drawFallbackWholeFruit(octx, m.fruitCenterX, m.fruitCenterY, m.fruitDiameter * 0.5);
-      offscreenBuiltSizeRef.current = { w: m.width, h: m.height, dpr: m.dpr, hasImg: false };
-    }
-    octx.restore();
-
-    // Replay already-peeled spiral progress if rebuilding mid-peel
-    const currentT = peelTRef.current;
-    if (currentT >= PEEL_COMPLETE_T) {
-      octx.clearRect(0, 0, pixelW, pixelH);
-    } else if (currentT > MIN_VISIBLE_PEEL_SPAN) {
-      const steps = Math.max(12, Math.ceil(currentT / 0.008));
-      for (let i = 0; i <= steps; i++) {
-        erasePeelStepOnOffscreen((currentT * i) / steps, m);
-      }
-    }
-  };
-
-  /**
-   * Refreshes the SVG overlay coordinates (dashed remaining spiral + cobalt drag handle).
+   * Refreshes the SVG overlay coordinates (Phase 0 stem cue & Phase 1 Petal #0 onboarding).
    */
   const syncSvgOverlay = (m: StageMetrics) => {
     const r = m.fruitDiameter * 0.5;
-    const t = peelTRef.current;
-    const pt = evaluateSpiral(t, m.fruitCenterX, m.fruitCenterY, r);
     const { crownX, crownY } = getStemAnchors(m);
 
+    const dirX = Math.cos(PETAL_0_BASE_ANGLE);
+    const dirY = Math.sin(PETAL_0_BASE_ANGLE);
+
+    const petal0RingX = m.fruitCenterX + dirX * (r * 0.28);
+    const petal0RingY = m.fruitCenterY + dirY * (r * 0.28) * 0.95;
+    const petal0ArrowEndX = m.fruitCenterX + dirX * (r * 1.14);
+    const petal0ArrowEndY = m.fruitCenterY + dirY * (r * 1.14) * 0.95;
+
+    // Keep floating pill comfortably inside the stage width (pill width ~196px)
+    const petal0PillX = clamp(petal0ArrowEndX - 10, 108, Math.max(108, m.width - 108));
+    const petal0PillY = Math.max(24, petal0ArrowEndY - 24);
+
     setSvgOverlay({
-      handleX: pt.x,
-      handleY: pt.y,
-      handleAngleDeg: (Math.atan2(pt.ty, pt.tx) * 180) / Math.PI,
       stemHintX: crownX + m.fruitDiameter * 0.05,
       stemHintY: Math.max(36, crownY - m.fruitDiameter * 0.48),
+      petal0RingX,
+      petal0RingY,
+      petal0ArrowEndX,
+      petal0ArrowEndY,
+      petal0PillX,
+      petal0PillY,
+      petal0AngleDeg: (PETAL_0_BASE_ANGLE * 180) / Math.PI,
       visible: m.width > 10 && m.height > 10,
     });
   };
 
-  // Load images asynchronously without caching broken loads (loadImage handles eviction on error)
+  // Load images asynchronously without caching broken loads
   useEffect(() => {
     let cancelled = false;
 
@@ -607,7 +504,6 @@ export const PhaseIdleAndPeel: React.FC<PhaseIdleAndPeelProps> = ({
           if (cancelled) return;
           imagesRef.current[key] = img;
 
-          // Update ribbon CanvasPatterns when textures arrive
           const canvas = canvasRef.current;
           const ctx = canvas?.getContext('2d');
           if (ctx) {
@@ -619,13 +515,9 @@ export const PhaseIdleAndPeel: React.FC<PhaseIdleAndPeelProps> = ({
               texturesRef.current.innerPattern = ctx.createPattern(img, 'repeat');
             }
           }
-
-          if (key === 'wholePeel') {
-            rebuildOffscreenPeel(metricsRef.current);
-          }
         })
         .catch(() => {
-          // Graceful warm fallback remains active; broken loads are not cached
+          // Graceful warm fallback remains active
         });
     };
 
@@ -640,73 +532,96 @@ export const PhaseIdleAndPeel: React.FC<PhaseIdleAndPeelProps> = ({
     };
   }, []);
 
-  const getDeskLayout = (m: StageMetrics): DeskLayout => ({
-    fruitCenterX: m.fruitCenterX,
-    fruitCenterY: m.fruitCenterY,
-    fruitRadius: m.fruitDiameter * 0.5,
-    stageWidth: m.width,
-    stageHeight: m.height,
-  });
-
-  const finishPeelComplete = (now: number) => {
-    if (peelCompletedRef.current) return;
+  /**
+   * Snaps a petal cleanly off the tangerine, launches its curved 3D shell onto the
+   * perimeter tablecloth, and triggers the 380ms hold + 370ms outro once all 6 detach.
+   */
+  const snapPetalOff = (
+    petal: PeelPetal,
+    launchVx: number,
+    launchVy: number,
+    now: number,
+  ) => {
+    if (petal.status === 'detached') return;
     const m = metricsRef.current;
+    const r = m.fruitDiameter * 0.5;
 
-    peelTRef.current = 1;
-    peelCompletedRef.current = true;
-    popOffFinishingRef.current = false;
+    petal.status = 'detached';
+    petal.pullProgress = 1;
+    petal.targetProgress = 1;
+    petal.pullVel = 0;
+    petal.lateralBend = 0;
+    petal.targetLateralBend = 0;
+
+    if (activePetalIdRef.current === petal.id) {
+      activePetalIdRef.current = null;
+    }
+
+    // Release active drag so player can cleanly grab the next petal
     pointerRef.current.mode = 'none';
+    pointerRef.current.dragActivated = false;
     setIsPeelDragging(false);
-    setPeelPercent(100);
+    setOnboardingDismissed(true);
+
     soundEngine.stopPeelLoop();
     soundEngine.playPeelBreak();
-    maxBridge.hapticNotification('success');
+    maxBridge.hapticImpact('medium');
 
-    // Relieved spring bounce squish on final pop-off
+    // Launch curved rigid-elastic 3D shell onto its clean perimeter tablecloth slot
+    const slotIdx = detachedCountRef.current;
+    const chunk = createDetachedPeelChunk(
+      petal,
+      getStageLayout(m),
+      launchVx,
+      launchVy,
+      slotIdx,
+    );
+    detachedChunksRef.current.push(chunk);
+
+    // Subtle relieved citrus recoil on snap-off
     squishRef.current.active = false;
-    squishRef.current.velX += 2.3;
-    squishRef.current.velY -= 1.9;
+    squishRef.current.velX += 1.6;
+    squishRef.current.velY -= 1.3;
 
-    // Finish clearing offscreen peel mask cleanly
-    const off = offscreenPeelRef.current;
-    if (off) {
-      const octx = off.getContext('2d');
-      octx?.clearRect(0, 0, off.width, off.height);
+    const snapX = m.fruitCenterX + petal.dirX * r * 0.85;
+    const snapY = m.fruitCenterY + petal.dirY * r * 0.8;
+    spawnRipple(snapX, snapY, '#FF6B00');
+
+    detachedCountRef.current += 1;
+    const nextDetached = detachedCountRef.current;
+    setDetachedCount(nextDetached);
+
+    // Check completion: all 6 petals peeled!
+    if (nextDetached >= PETAL_COUNT && !peelCompletedRef.current) {
+      peelCompletedRef.current = true;
+      setPeelPercent(100);
+      maxBridge.hapticNotification('success');
+
+      squishRef.current.velX += 1.2;
+      squishRef.current.velY -= 1.0;
+
+      // Begin choreographed outro: 380ms hold while 6th shell bounces, 370ms glide off-screen
+      outroActiveRef.current = true;
+      outroElapsedMsRef.current = 0;
+      outroGlideTriggeredRef.current = false;
+      setIsOutroGliding(false);
+
+      const durationMs = Math.max(
+        400,
+        Math.round(performance.now() - (peelStartMsRef.current || now)),
+      );
+      const isIdeal = abortCountRef.current <= 1;
+
+      if (completeTimeoutRef.current !== null) {
+        window.clearTimeout(completeTimeoutRef.current);
+      }
+      completeTimeoutRef.current = window.setTimeout(() => {
+        onPeelCompleteRef.current({
+          idealSpiral: isIdeal,
+          durationMs,
+        });
+      }, OUTRO_TOTAL_MS);
     }
-
-    // Snap the final peel curl free into a dramatic coiled desk ribbon
-    const finalRibbon = activeRibbonRef.current.detach(
-      getDeskLayout(m),
-      idealSpiralRef.current,
-      detachSlotCounterRef.current++,
-    );
-    if (finalRibbon) {
-      detachedRibbonsRef.current.push(finalRibbon);
-    }
-
-    // Begin 750ms choreographed outro (0-420ms: curl tumbles & fruit bounces; 420-750ms: HUD & desk items glide off edges)
-    outroActiveRef.current = true;
-    outroElapsedMsRef.current = 0;
-    outroGlideTriggeredRef.current = false;
-    setIsOutroGliding(false);
-
-    syncSvgOverlay(m);
-
-    const durationMs = Math.max(
-      400,
-      Math.round(performance.now() - (peelStartMsRef.current || now)),
-    );
-    const isIdeal = idealSpiralRef.current;
-
-    if (completeTimeoutRef.current !== null) {
-      window.clearTimeout(completeTimeoutRef.current);
-    }
-    completeTimeoutRef.current = window.setTimeout(() => {
-      onPeelCompleteRef.current({
-        idealSpiral: isIdeal,
-        durationMs,
-      });
-    }, OUTRO_TOTAL_MS);
   };
 
   // Reset / sync internal state when `phase` prop transitions
@@ -720,14 +635,13 @@ export const PhaseIdleAndPeel: React.FC<PhaseIdleAndPeelProps> = ({
     }
 
     if (phase === 'IDLE_STEM') {
-      peelTRef.current = 0;
-      segmentStartTRef.current = 0;
-      idealSpiralRef.current = true;
+      petalsRef.current = createInitialPetals();
+      activePetalIdRef.current = null;
+      detachedChunksRef.current = [];
+      detachedCountRef.current = 0;
+      abortCountRef.current = 0;
       peelCompletedRef.current = false;
-      popOffFinishingRef.current = false;
-      lastHapticTickTRef.current = 0;
       lastForwardProgressMsRef.current = 0;
-      detachSlotCounterRef.current = 0;
       idleNoStemPullMsRef.current = 0;
       stemHintShownRef.current = true;
       outroActiveRef.current = false;
@@ -739,12 +653,11 @@ export const PhaseIdleAndPeel: React.FC<PhaseIdleAndPeelProps> = ({
 
       setShowStemHint(true);
       setPeelPercent(0);
-      setIdealSpiral(true);
+      setDetachedCount(0);
       setIsPeelDragging(false);
+      setOnboardingDismissed(false);
       setIsOutroGliding(false);
 
-      activeRibbonRef.current.reset(true);
-      detachedRibbonsRef.current = [];
       oilPoolRef.current.reset();
       soundEngine.stopPeelLoop();
 
@@ -765,18 +678,16 @@ export const PhaseIdleAndPeel: React.FC<PhaseIdleAndPeelProps> = ({
         scale: 1,
       };
 
-      rebuildOffscreenPeel(m);
       syncSvgOverlay(m);
     } else if (phase === 'PEELING_SPIRAL') {
       peelStartMsRef.current = performance.now();
-      peelTRef.current = 0;
-      segmentStartTRef.current = 0;
-      idealSpiralRef.current = true;
+      petalsRef.current = createInitialPetals();
+      activePetalIdRef.current = null;
+      detachedChunksRef.current = [];
+      detachedCountRef.current = 0;
+      abortCountRef.current = 0;
       peelCompletedRef.current = false;
-      popOffFinishingRef.current = false;
-      lastHapticTickTRef.current = 0;
       lastForwardProgressMsRef.current = performance.now();
-      detachSlotCounterRef.current = 0;
       outroActiveRef.current = false;
       outroElapsedMsRef.current = 0;
       outroGlideTriggeredRef.current = false;
@@ -784,13 +695,11 @@ export const PhaseIdleAndPeel: React.FC<PhaseIdleAndPeelProps> = ({
       recoilRef.current = { x: 0, y: 0, rot: 0, scaleX: 1, scaleY: 1 };
 
       setPeelPercent(0);
-      setIdealSpiral(true);
+      setDetachedCount(0);
       setShowStemHint(false);
+      setIsPeelDragging(false);
+      setOnboardingDismissed(false);
       setIsOutroGliding(false);
-
-      // Keep peel ribbon strictly hidden at peeledSpan === 0 (ZERO pre-touch rag/tab!)
-      activeRibbonRef.current.reset(true);
-      detachedRibbonsRef.current = [];
 
       // If entered directly in PEELING_SPIRAL (e.g. "Peel another"), place stem resting at bottom-left
       if (stemRef.current.mode === 'attached' || stemRef.current.mode === 'auto_snap') {
@@ -812,7 +721,6 @@ export const PhaseIdleAndPeel: React.FC<PhaseIdleAndPeelProps> = ({
         };
       }
 
-      rebuildOffscreenPeel(m);
       syncSvgOverlay(m);
     }
   }, [phase]);
@@ -858,6 +766,10 @@ export const PhaseIdleAndPeel: React.FC<PhaseIdleAndPeelProps> = ({
     const ctx = canvas.getContext('2d');
     if (!ctx) return;
 
+    if (!offscreenPeelRef.current) {
+      offscreenPeelRef.current = document.createElement('canvas');
+    }
+
     // Build patterns if textures were already cached before mount
     if (imagesRef.current.peelOuter && !texturesRef.current.outerPattern) {
       texturesRef.current.outerImg = imagesRef.current.peelOuter;
@@ -891,20 +803,6 @@ export const PhaseIdleAndPeel: React.FC<PhaseIdleAndPeelProps> = ({
         stemRef.current.y = crownY;
       }
 
-      const prev = offscreenBuiltSizeRef.current;
-      if (prev.w !== m.width || prev.h !== m.height || prev.dpr !== m.dpr) {
-        rebuildOffscreenPeel(m);
-        if (phaseRef.current === 'PEELING_SPIRAL' && !peelCompletedRef.current) {
-          const currentSpan = Math.max(0, peelTRef.current - segmentStartTRef.current);
-          if (currentSpan > MIN_VISIBLE_PEEL_SPAN) {
-            const rNow = m.fruitDiameter * 0.5;
-            const anchorNow = evaluateSpiral(peelTRef.current, m.fruitCenterX, m.fruitCenterY, rNow);
-            activeRibbonRef.current.initTabAt(anchorNow, rNow, currentSpan);
-          } else {
-            activeRibbonRef.current.reset(true);
-          }
-        }
-      }
       syncSvgOverlay(m);
     };
 
@@ -914,378 +812,6 @@ export const PhaseIdleAndPeel: React.FC<PhaseIdleAndPeelProps> = ({
 
     let rafId = 0;
     let lastTime = performance.now();
-
-    const frame = (now: number) => {
-      const dtMs = Math.min(33, Math.max(1, now - lastTime));
-      const dtSec = dtMs / 1000;
-      lastTime = now;
-
-      const m = metricsRef.current;
-      const r = m.fruitDiameter * 0.5;
-      const drawSize = getSpriteDrawSize(m.fruitDiameter);
-
-      // 1. Update squish damped spring (stiffness = 260, damping = 14)
-      const sq = squishRef.current;
-      if (sq.active) {
-        // Smoothly ease toward pressed squish target
-        const lerp = 1 - Math.exp(-22 * dtSec);
-        sq.scaleX += (sq.targetX - sq.scaleX) * lerp;
-        sq.scaleY += (sq.targetY - sq.scaleY) * lerp;
-        sq.velX = 0;
-        sq.velY = 0;
-      } else {
-        const stiffness = 260;
-        const damping = 14;
-        const ax = (1 - sq.scaleX) * stiffness - sq.velX * damping;
-        const ay = (1 - sq.scaleY) * stiffness - sq.velY * damping;
-        sq.velX += ax * dtSec;
-        sq.velY += ay * dtSec;
-        sq.scaleX += sq.velX * dtSec;
-        sq.scaleY += sq.velY * dtSec;
-      }
-
-      // 2. Update Phase 0 anti-frustration timer & stem physics
-      const stem = stemRef.current;
-      if (phaseRef.current === 'IDLE_STEM' && stem.mode === 'attached') {
-        if (pointerRef.current.mode !== 'stem') {
-          idleNoStemPullMsRef.current += dtMs;
-          if (idleNoStemPullMsRef.current >= STEM_HINT_DELAY_MS && !stemHintShownRef.current) {
-            stemHintShownRef.current = true;
-            setShowStemHint(true);
-          }
-        }
-        // Spring pull back to 0 if not pulling
-        if (pointerRef.current.mode !== 'stem') {
-          const back = Math.exp(-16 * dtSec);
-          stem.pullDx *= back;
-          stem.pullDy *= back;
-        }
-      } else if (stem.mode === 'auto_snap') {
-        stem.autoSnapElapsed += dtMs;
-        const p = clamp(stem.autoSnapElapsed / AUTO_SNAP_DURATION_MS, 0, 1);
-        stem.pullDy = -40 * (p * p);
-        stem.pullDx = Math.sin(p * Math.PI) * 5;
-        if (p >= 1) {
-          triggerStemSnap();
-        }
-      } else if (stem.mode === 'flying') {
-        stem.flightElapsed += dtSec;
-        const u = clamp(stem.flightElapsed / stem.flightDuration, 0, 1);
-        // Ballistic parabolic arc to bottom-left desk
-        const easeX = 1 - Math.pow(1 - u, 2);
-        stem.x = stem.startX + (stem.targetX - stem.startX) * easeX;
-        const linearY = stem.startY + (stem.targetY - stem.startY) * u;
-        const arcHeight = Math.max(70, m.fruitDiameter * 0.42);
-        stem.y = linearY - Math.sin(u * Math.PI) * arcHeight;
-        stem.scale = 1 - (1 - 0.62) * u;
-        stem.rotation = -0.45 * u - Math.sin(u * Math.PI) * 0.35;
-
-        if (u >= 1) {
-          stem.mode = 'resting';
-          stem.x = stem.targetX;
-          stem.y = stem.targetY;
-          stem.scale = 0.62;
-          stem.rotation = -0.45;
-        }
-      }
-
-      // 3. Choreographed mount entrance (420ms spring slide + gentle roll onto paper table)
-      let entranceX = 0;
-      let entranceY = 0;
-      let entranceRot = 0;
-      if (entranceActiveRef.current) {
-        entranceElapsedMsRef.current += dtMs;
-        const u = clamp(entranceElapsedMsRef.current / ENTRANCE_DURATION_MS, 0, 1);
-        if (u >= 1) {
-          entranceActiveRef.current = false;
-        } else {
-          const spring = 1 - Math.exp(-8.5 * u) * Math.cos(u * Math.PI * 1.35);
-          const rem = 1 - spring;
-          entranceX = -64 * rem;
-          entranceY = -8 * Math.sin(u * Math.PI) * (1 - u);
-          entranceRot = -0.22 * rem;
-        }
-      }
-
-      // 4. Choreographed 750ms Phase 1 -> Phase 2 outro
-      let outroGlideT = 0;
-      if (outroActiveRef.current) {
-        outroElapsedMsRef.current += dtMs;
-        if (outroElapsedMsRef.current >= OUTRO_GLIDE_START_MS && !outroGlideTriggeredRef.current) {
-          outroGlideTriggeredRef.current = true;
-          setIsOutroGliding(true);
-        }
-        outroGlideT = clamp(
-          (outroElapsedMsRef.current - OUTRO_GLIDE_START_MS) /
-            (OUTRO_TOTAL_MS - OUTRO_GLIDE_START_MS),
-          0,
-          1,
-        );
-      }
-
-      // 5. Final 8% magnetic pop-off auto-finish smoothing
-      if (
-        phaseRef.current === 'PEELING_SPIRAL' &&
-        popOffFinishingRef.current &&
-        !peelCompletedRef.current
-      ) {
-        const curT = peelTRef.current;
-        const stepT = Math.min(1 - curT, dtSec * 0.65);
-        const nextT = Math.min(1, curT + stepT);
-        const substeps = Math.max(1, Math.ceil((nextT - curT) / 0.006));
-        for (let s = 1; s <= substeps; s++) {
-          erasePeelStepOnOffscreen(curT + ((nextT - curT) * s) / substeps, m);
-        }
-        peelTRef.current = nextT;
-        const pct = Math.min(100, Math.round(nextT * 100));
-        setPeelPercent((prev) => (prev !== pct ? pct : prev));
-        syncSvgOverlay(m);
-        if (nextT >= PEEL_COMPLETE_T) {
-          finishPeelComplete(now);
-        }
-      }
-
-      // 6. Update Phase 1 Verlet ribbon, tactile fruit recoil, detached curls, and oil particles
-      const anchor = evaluateSpiral(peelTRef.current, m.fruitCenterX, m.fruitCenterY, r);
-      const draggingPeel =
-        phaseRef.current === 'PEELING_SPIRAL' &&
-        pointerRef.current.mode === 'peel' &&
-        !peelCompletedRef.current;
-
-      // Tactile fruit micro-recoil (±1.5°, ±2.5px pull bias toward tear point while gripping)
-      const rec = recoilRef.current;
-      let targetRecX = 0;
-      let targetRecY = 0;
-      let targetRecRot = 0;
-      let targetRecSx = 1;
-      let targetRecSy = 1;
-      if (draggingPeel) {
-        const ptrPullX = clamp((pointerRef.current.lastX - anchor.x) / 90, -1, 1);
-        const ptrPullY = clamp((pointerRef.current.lastY - anchor.y) / 90, -1, 1);
-        targetRecX = clamp(((anchor.x - m.fruitCenterX) / r) * 1.8 + ptrPullX * 0.9, -2.5, 2.5);
-        targetRecY = clamp(((anchor.y - m.fruitCenterY) / r) * 1.8 + ptrPullY * 0.9, -2.5, 2.5);
-        const torque =
-          (anchor.x - m.fruitCenterX) * (pointerRef.current.lastY - anchor.y) -
-          (anchor.y - m.fruitCenterY) * (pointerRef.current.lastX - anchor.x);
-        targetRecRot = clamp(torque / (r * 135), -1, 1) * ((1.5 * Math.PI) / 180);
-        targetRecSx = 1.012;
-        targetRecSy = 0.989;
-      }
-      const recLerp = 1 - Math.exp((outroActiveRef.current ? -24 : -16) * dtSec);
-      rec.x += (targetRecX - rec.x) * recLerp;
-      rec.y += (targetRecY - rec.y) * recLerp;
-      rec.rot += (targetRecRot - rec.rot) * recLerp;
-      rec.scaleX += (targetRecSx - rec.scaleX) * recLerp;
-      rec.scaleY += (targetRecSy - rec.scaleY) * recLerp;
-
-      if (phaseRef.current === 'PEELING_SPIRAL' && !peelCompletedRef.current) {
-        activeRibbonRef.current.update({
-          anchor: {
-            ...anchor,
-            x: anchor.x + rec.x,
-            y: anchor.y + rec.y,
-          },
-          pointerX: pointerRef.current.lastX,
-          pointerY: pointerRef.current.lastY,
-          isDragging: draggingPeel,
-          peeledSpan: Math.max(0, peelTRef.current - segmentStartTRef.current),
-          fruitRadius: r,
-          dtSec,
-        });
-
-        // Smoothly decay peel loop audio ONLY when forward progress pauses for > 120ms
-        if (draggingPeel && now - lastForwardProgressMsRef.current > PEEL_AUDIO_PAUSE_DECAY_MS) {
-          pointerRef.current.smoothedSpeed *= Math.exp(-10 * dtSec);
-          soundEngine.updatePeelLoop(pointerRef.current.smoothedSpeed);
-        }
-      }
-
-      if (detachedRibbonsRef.current.length > 0) {
-        updateDetachedRibbons(detachedRibbonsRef.current, getDeskLayout(m), dtSec);
-      }
-
-      oilPoolRef.current.update(dtSec);
-
-      // ==================== RENDER (4-Layer 2D Canvas) ====================
-      ctx.save();
-      ctx.setTransform(m.dpr, 0, 0, m.dpr, 0, 0);
-      ctx.clearRect(0, 0, m.width, m.height);
-
-      // Soft studio contact shadow beneath fruit (tracks entrance & subtle recoil)
-      const fruitOffsetX = entranceX + rec.x;
-      const fruitOffsetY = entranceY + rec.y;
-      const totalScaleX = sq.scaleX * rec.scaleX;
-      const totalScaleY = sq.scaleY * rec.scaleY;
-
-      const shadowY = m.fruitCenterY + r * 0.88 + fruitOffsetY * 0.35;
-      const shadowX = m.fruitCenterX + r * 0.06 + fruitOffsetX;
-      const shadowGrad = ctx.createRadialGradient(
-        shadowX,
-        shadowY,
-        r * 0.08,
-        shadowX,
-        shadowY,
-        r * 0.92,
-      );
-      shadowGrad.addColorStop(0, 'rgba(24, 24, 27, 0.22)');
-      shadowGrad.addColorStop(0.55, 'rgba(24, 24, 27, 0.09)');
-      shadowGrad.addColorStop(1, 'rgba(24, 24, 27, 0)');
-      ctx.save();
-      ctx.translate(shadowX, shadowY);
-      ctx.scale(1.06 * totalScaleX, 0.26);
-      ctx.beginPath();
-      ctx.arc(0, 0, r * 0.92, 0, Math.PI * 2);
-      ctx.fillStyle = shadowGrad;
-      ctx.fill();
-      ctx.restore();
-
-      // Resting detached stem trophy on bottom-left desk (glides outward during 420-750ms outro)
-      if (stem.mode === 'resting') {
-        const easedOutro = outroGlideT * outroGlideT * (3 - 2 * outroGlideT);
-        const stemAlpha = 1 - easedOutro;
-        if (stemAlpha > 0.01) {
-          ctx.save();
-          ctx.globalAlpha = stemAlpha;
-          drawStemAt(
-            ctx,
-            stem.x - easedOutro * 130,
-            stem.y + easedOutro * 26,
-            m.fruitDiameter * 0.52 * stem.scale,
-            stem.rotation - easedOutro * 0.25,
-            1,
-            true,
-          );
-          ctx.restore();
-        }
-      }
-
-      // Detached fallen Verlet peel curls resting around left/right/bottom margins of fruit
-      if (detachedRibbonsRef.current.length > 0) {
-        renderDetachedRibbons(ctx, detachedRibbonsRef.current, texturesRef.current, outroGlideT);
-      }
-
-      // Fruit body transform (entrance roll + recoil micro-lean + squish around exact center)
-      ctx.save();
-      ctx.translate(m.fruitCenterX + fruitOffsetX, m.fruitCenterY + fruitOffsetY);
-      ctx.rotate(entranceRot + rec.rot);
-      ctx.scale(totalScaleX, totalScaleY);
-      ctx.translate(-m.fruitCenterX, -m.fruitCenterY);
-
-      // LAYER 1: mandarin_albedo_base.webp (pixel-aligned under Layer 2)
-      const albedoImg = imagesRef.current.albedoBase;
-      if (albedoImg && albedoImg.complete && albedoImg.naturalWidth > 0) {
-        ctx.drawImage(
-          albedoImg,
-          m.fruitCenterX - drawSize * 0.5,
-          m.fruitCenterY - drawSize * 0.5,
-          drawSize,
-          drawSize,
-        );
-      } else {
-        drawFallbackAlbedoFruit(ctx, m.fruitCenterX, m.fruitCenterY, r);
-      }
-
-      // LAYER 2: Offscreen peel canvas with 3mm rind thickness inner-shadow pass clipped to fruit radius
-      const offPeel = offscreenPeelRef.current;
-      if (offPeel && offPeel.width > 0 && offPeel.height > 0 && !peelCompletedRef.current) {
-        ctx.save();
-        ctx.beginPath();
-        ctx.ellipse(m.fruitCenterX, m.fruitCenterY, r * 1.01, r * 0.96, 0, 0, Math.PI * 2);
-        ctx.clip();
-
-        // Warm 3mm cut-depth shadow beneath remaining orange rind & its 4.5px #F5EFE4 pith rim
-        ctx.shadowColor = 'rgba(55, 20, 0, 0.26)';
-        ctx.shadowOffsetX = 2 * m.dpr;
-        ctx.shadowOffsetY = 4 * m.dpr;
-        ctx.shadowBlur = 3.5 * m.dpr;
-        ctx.drawImage(offPeel, 0, 0, m.width, m.height);
-
-        // Remaining dashed spiral guide [t..1] rendered on canvas UNDER ActivePeelRibbon,
-        // clipped cleanly to the fruit interior and tracked with fruitOffset/recoil/entrance
-        if (phaseRef.current === 'PEELING_SPIRAL' && peelTRef.current < PEEL_COMPLETE_T) {
-          const startT = clamp(peelTRef.current, 0, 1);
-          const span = 1 - startT;
-          const samples = Math.max(10, Math.ceil(88 * span));
-          ctx.shadowColor = 'transparent';
-          ctx.shadowBlur = 0;
-          ctx.shadowOffsetX = 0;
-          ctx.shadowOffsetY = 0;
-          ctx.beginPath();
-          for (let i = 0; i <= samples; i++) {
-            const st = startT + (span * i) / samples;
-            const spt = evaluateSpiral(st, m.fruitCenterX, m.fruitCenterY, r);
-            if (i === 0) {
-              ctx.moveTo(spt.x, spt.y);
-            } else {
-              ctx.lineTo(spt.x, spt.y);
-            }
-          }
-          ctx.strokeStyle = 'rgba(99, 96, 90, 0.52)';
-          ctx.lineWidth = 1.5;
-          ctx.lineCap = 'round';
-          ctx.setLineDash([4, 5]);
-          ctx.stroke();
-          ctx.setLineDash([]);
-        }
-        ctx.restore();
-      }
-
-      ctx.restore();
-
-      // Attached or auto-snapping stem rendered dead-center on the green calyx star (follows entrance & squish)
-      if (stem.mode === 'attached' || stem.mode === 'auto_snap') {
-        const { crownX, crownY } = getStemAnchors(m);
-        const stretchT = clamp(-stem.pullDy / 42, 0, 1);
-        const stemScaleY = 1 + stretchT * 0.14;
-        const stemTilt = clamp(stem.pullDx / 90, -0.32, 0.32) + entranceRot;
-        const crownOffsetX = crownX - m.fruitCenterX;
-        const crownOffsetY = crownY - m.fruitCenterY;
-        const cosE = Math.cos(entranceRot);
-        const sinE = Math.sin(entranceRot);
-        const rotCrownX =
-          m.fruitCenterX + (crownOffsetX * cosE - crownOffsetY * sinE) * totalScaleX;
-        const rotCrownY =
-          m.fruitCenterY + (crownOffsetX * sinE + crownOffsetY * cosE) * totalScaleY;
-        const drawX = rotCrownX + fruitOffsetX + stem.pullDx * 0.18;
-        const drawY = rotCrownY + fruitOffsetY + Math.min(4, stem.pullDy * 0.25);
-
-        drawStemAt(
-          ctx,
-          drawX,
-          drawY,
-          m.fruitDiameter * 0.5,
-          stemTilt,
-          stemScaleY,
-          false,
-        );
-      } else if (stem.mode === 'flying') {
-        drawStemAt(
-          ctx,
-          stem.x,
-          stem.y,
-          m.fruitDiameter * 0.5 * stem.scale,
-          stem.rotation,
-          1,
-          false,
-        );
-      }
-
-      // LAYER 3: Rigid-elastic curved peel ribbon (strictly hidden until peeledSpan > 0.008)
-      if (
-        phaseRef.current === 'PEELING_SPIRAL' &&
-        !peelCompletedRef.current &&
-        peelTRef.current - segmentStartTRef.current > MIN_VISIBLE_PEEL_SPAN
-      ) {
-        activeRibbonRef.current.render(ctx, texturesRef.current);
-      }
-
-      // LAYER 4: Citrus essential oil spray & refractive glass droplets
-      oilPoolRef.current.render(ctx);
-
-      ctx.restore();
-
-      rafId = window.requestAnimationFrame(frame);
-    };
 
     const drawStemAt = (
       c: CanvasRenderingContext2D,
@@ -1320,6 +846,341 @@ export const PhaseIdleAndPeel: React.FC<PhaseIdleAndPeelProps> = ({
       }
 
       c.restore();
+    };
+
+    const frame = (now: number) => {
+      const dtMs = Math.min(33, Math.max(1, now - lastTime));
+      const dtSec = dtMs / 1000;
+      lastTime = now;
+
+      const m = metricsRef.current;
+      const r = m.fruitDiameter * 0.5;
+      const drawSize = getSpriteDrawSize(m.fruitDiameter);
+
+      // 1. Update squish damped spring
+      const sq = squishRef.current;
+      if (sq.active) {
+        const lerp = 1 - Math.exp(-22 * dtSec);
+        sq.scaleX += (sq.targetX - sq.scaleX) * lerp;
+        sq.scaleY += (sq.targetY - sq.scaleY) * lerp;
+        sq.velX = 0;
+        sq.velY = 0;
+      } else {
+        const stiffness = 260;
+        const damping = 14;
+        const ax = (1 - sq.scaleX) * stiffness - sq.velX * damping;
+        const ay = (1 - sq.scaleY) * stiffness - sq.velY * damping;
+        sq.velX += ax * dtSec;
+        sq.velY += ay * dtSec;
+        sq.scaleX += sq.velX * dtSec;
+        sq.scaleY += sq.velY * dtSec;
+      }
+
+      // 2. Update Phase 0 stem physics
+      const stem = stemRef.current;
+      if (phaseRef.current === 'IDLE_STEM' && stem.mode === 'attached') {
+        if (pointerRef.current.mode !== 'stem') {
+          idleNoStemPullMsRef.current += dtMs;
+          if (idleNoStemPullMsRef.current >= STEM_HINT_DELAY_MS && !stemHintShownRef.current) {
+            stemHintShownRef.current = true;
+            setShowStemHint(true);
+          }
+          const back = Math.exp(-16 * dtSec);
+          stem.pullDx *= back;
+          stem.pullDy *= back;
+        }
+      } else if (stem.mode === 'auto_snap') {
+        stem.autoSnapElapsed += dtMs;
+        const p = clamp(stem.autoSnapElapsed / AUTO_SNAP_DURATION_MS, 0, 1);
+        stem.pullDy = -40 * (p * p);
+        stem.pullDx = Math.sin(p * Math.PI) * 5;
+        if (p >= 1) {
+          triggerStemSnap();
+        }
+      } else if (stem.mode === 'flying') {
+        stem.flightElapsed += dtSec;
+        const u = clamp(stem.flightElapsed / stem.flightDuration, 0, 1);
+        const easeX = 1 - Math.pow(1 - u, 2);
+        stem.x = stem.startX + (stem.targetX - stem.startX) * easeX;
+        const linearY = stem.startY + (stem.targetY - stem.startY) * u;
+        const arcHeight = Math.max(70, m.fruitDiameter * 0.42);
+        stem.y = linearY - Math.sin(u * Math.PI) * arcHeight;
+        stem.scale = 1 - (1 - 0.62) * u;
+        stem.rotation = -0.45 * u - Math.sin(u * Math.PI) * 0.35;
+
+        if (u >= 1) {
+          stem.mode = 'resting';
+          stem.x = stem.targetX;
+          stem.y = stem.targetY;
+          stem.scale = 0.62;
+          stem.rotation = -0.45;
+        }
+      }
+
+      // 3. Choreographed mount entrance (420ms)
+      let entranceX = 0;
+      let entranceY = 0;
+      let entranceRot = 0;
+      if (entranceActiveRef.current) {
+        entranceElapsedMsRef.current += dtMs;
+        const u = clamp(entranceElapsedMsRef.current / ENTRANCE_DURATION_MS, 0, 1);
+        if (u >= 1) {
+          entranceActiveRef.current = false;
+        } else {
+          const spring = 1 - Math.exp(-8.5 * u) * Math.cos(u * Math.PI * 1.35);
+          const rem = 1 - spring;
+          entranceX = -64 * rem;
+          entranceY = -8 * Math.sin(u * Math.PI) * (1 - u);
+          entranceRot = -0.22 * rem;
+        }
+      }
+
+      // 4. Choreographed outro (380ms hold + 370ms glide = 750ms)
+      let outroGlideT = 0;
+      if (outroActiveRef.current) {
+        outroElapsedMsRef.current += dtMs;
+        if (outroElapsedMsRef.current >= OUTRO_GLIDE_START_MS && !outroGlideTriggeredRef.current) {
+          outroGlideTriggeredRef.current = true;
+          setIsOutroGliding(true);
+        }
+        outroGlideT = clamp(
+          (outroElapsedMsRef.current - OUTRO_GLIDE_START_MS) /
+            (OUTRO_TOTAL_MS - OUTRO_GLIDE_START_MS),
+          0,
+          1,
+        );
+      }
+
+      // 5. Critically damped spring update for all 6 petals (zeta = 1.0, zero overshoot)
+      const petals = petalsRef.current;
+      const activeId = activePetalIdRef.current;
+      if (phaseRef.current === 'PEELING_SPIRAL') {
+        stepPetalsSpring(petals, activeId, dtSec);
+
+        // Compute continuous progress across all 6 petals + check haptics/snap threshold
+        let progressSum = 0;
+        for (let i = 0; i < petals.length; i++) {
+          const p = petals[i];
+          if (p.status === 'detached') {
+            progressSum += 1;
+          } else {
+            progressSum += clamp(p.pullProgress / PETAL_SNAP_PROGRESS, 0, 0.99);
+            if (p.id === activeId && p.status === 'pulling') {
+              if (p.pullProgress >= 0.25 && !p.haptic25Fired) {
+                p.haptic25Fired = true;
+                maxBridge.hapticSelection();
+              }
+              if (p.pullProgress >= 0.5 && !p.haptic50Fired) {
+                p.haptic50Fired = true;
+                maxBridge.hapticSelection();
+              }
+              if (p.pullProgress >= PETAL_SNAP_PROGRESS && !peelCompletedRef.current) {
+                snapPetalOff(
+                  p,
+                  p.dirX * Math.max(180, pointerRef.current.smoothedOutwardSpeed * 0.5),
+                  p.dirY * Math.max(180, pointerRef.current.smoothedOutwardSpeed * 0.5),
+                  now,
+                );
+              }
+            }
+          }
+        }
+
+        const pct = peelCompletedRef.current
+          ? 100
+          : Math.min(99, Math.round((progressSum / PETAL_COUNT) * 100));
+        setPeelPercent((prev) => (prev !== pct ? pct : prev));
+      }
+
+      // 6. Tactile fruit micro-recoil while pulling a petal
+      const activePetal =
+        activeId !== null ? petals.find((p) => p.id === activeId && p.status === 'pulling') : null;
+      const draggingPeel =
+        phaseRef.current === 'PEELING_SPIRAL' &&
+        Boolean(activePetal) &&
+        !peelCompletedRef.current;
+
+      const rec = recoilRef.current;
+      let targetRecX = 0;
+      let targetRecY = 0;
+      let targetRecRot = 0;
+      let targetRecSx = 1;
+      let targetRecSy = 1;
+      if (draggingPeel && activePetal) {
+        const pullMag = clamp(activePetal.pullProgress, 0, 1);
+        targetRecX = clamp(activePetal.dirX * (1.2 + pullMag * 2.0), -3, 3);
+        targetRecY = clamp(activePetal.dirY * (1.2 + pullMag * 2.0), -3, 3);
+        targetRecRot = clamp(activePetal.lateralBend * 0.04, -0.025, 0.025);
+        targetRecSx = 1 + 0.012 * pullMag;
+        targetRecSy = 1 - 0.01 * pullMag;
+
+        // Smoothly decay peel loop audio ONLY when forward progress pauses > 120ms
+        if (now - lastForwardProgressMsRef.current > PEEL_AUDIO_PAUSE_DECAY_MS) {
+          pointerRef.current.smoothedSpeed *= Math.exp(-10 * dtSec);
+          soundEngine.updatePeelLoop(pointerRef.current.smoothedSpeed);
+        }
+      }
+      const recLerp = 1 - Math.exp((outroActiveRef.current ? -24 : -16) * dtSec);
+      rec.x += (targetRecX - rec.x) * recLerp;
+      rec.y += (targetRecY - rec.y) * recLerp;
+      rec.rot += (targetRecRot - rec.rot) * recLerp;
+      rec.scaleX += (targetRecSx - rec.scaleX) * recLerp;
+      rec.scaleY += (targetRecSy - rec.scaleY) * recLerp;
+
+      if (detachedChunksRef.current.length > 0) {
+        updateDetachedPeelChunks(detachedChunksRef.current, getStageLayout(m), dtSec);
+      }
+
+      oilPoolRef.current.update(dtSec);
+
+      // ==================== RENDER (4-Layer Analytical 2D Canvas) ====================
+      ctx.save();
+      ctx.setTransform(m.dpr, 0, 0, m.dpr, 0, 0);
+      ctx.clearRect(0, 0, m.width, m.height);
+
+      const fruitOffsetX = entranceX + rec.x;
+      const fruitOffsetY = entranceY + rec.y;
+      const totalScaleX = sq.scaleX * rec.scaleX;
+      const totalScaleY = sq.scaleY * rec.scaleY;
+
+      // ---------- LAYER 0: Fruit shadow + resting green stem + fallen 3D curved peel shells ----------
+      const shadowY = m.fruitCenterY + r * 0.88 + fruitOffsetY * 0.35;
+      const shadowX = m.fruitCenterX + r * 0.06 + fruitOffsetX;
+      const shadowGrad = ctx.createRadialGradient(
+        shadowX,
+        shadowY,
+        r * 0.08,
+        shadowX,
+        shadowY,
+        r * 0.92,
+      );
+      shadowGrad.addColorStop(0, 'rgba(24, 24, 27, 0.22)');
+      shadowGrad.addColorStop(0.55, 'rgba(24, 24, 27, 0.09)');
+      shadowGrad.addColorStop(1, 'rgba(24, 24, 27, 0)');
+      ctx.save();
+      ctx.translate(shadowX, shadowY);
+      ctx.scale(1.06 * totalScaleX, 0.26);
+      ctx.beginPath();
+      ctx.arc(0, 0, r * 0.92, 0, Math.PI * 2);
+      ctx.fillStyle = shadowGrad;
+      ctx.fill();
+      ctx.restore();
+
+      // Resting detached green stem on bottom-left tablecloth (glides off during outro)
+      if (stem.mode === 'resting') {
+        const easedOutro = outroGlideT * outroGlideT * (3 - 2 * outroGlideT);
+        const stemAlpha = 1 - easedOutro;
+        if (stemAlpha > 0.01) {
+          ctx.save();
+          ctx.globalAlpha = stemAlpha;
+          drawStemAt(
+            ctx,
+            stem.x - easedOutro * 130,
+            stem.y + easedOutro * 26,
+            m.fruitDiameter * 0.52 * stem.scale,
+            stem.rotation - easedOutro * 0.25,
+            1,
+            true,
+          );
+          ctx.restore();
+        }
+      }
+
+      // Fallen rigid-elastic curved 3D peel shells on perimeter tablecloth
+      if (detachedChunksRef.current.length > 0) {
+        renderDetachedPeelChunks(ctx, detachedChunksRef.current, texturesRef.current, outroGlideT);
+      }
+
+      // ---------- LAYER 1 & LAYER 2 (inside fruit recoil/squish/entrance transform) ----------
+      ctx.save();
+      ctx.translate(m.fruitCenterX + fruitOffsetX, m.fruitCenterY + fruitOffsetY);
+      ctx.rotate(entranceRot + rec.rot);
+      ctx.scale(totalScaleX, totalScaleY);
+      ctx.translate(-m.fruitCenterX, -m.fruitCenterY);
+
+      // LAYER 1a: Bare tangerine segments underneath (`mandarin_albedo_base.webp`)
+      const albedoImg = imagesRef.current.albedoBase;
+      if (albedoImg && albedoImg.complete && albedoImg.naturalWidth > 0) {
+        ctx.drawImage(
+          albedoImg,
+          m.fruitCenterX - drawSize * 0.5,
+          m.fruitCenterY - drawSize * 0.5,
+          drawSize,
+          drawSize,
+        );
+      } else {
+        drawFallbackAlbedoFruit(ctx, m.fruitCenterX, m.fruitCenterY, r);
+      }
+
+      // LAYER 1b: Remaining unpeeled rind (`mandarin_whole_peel.webp`) clipped to unpeeled wedges
+      // with 4.5px creamy #F5EFE4 pith cut rim & warm cut-depth shadow along exposed tear seams
+      if (!peelCompletedRef.current && offscreenPeelRef.current) {
+        renderUnpeeledRindLayer(
+          ctx,
+          offscreenPeelRef.current,
+          petals,
+          imagesRef.current.wholePeel,
+          drawFallbackWholeFruit,
+          m.fruitCenterX,
+          m.fruitCenterY,
+          r,
+          drawSize,
+          m.dpr,
+          m.width,
+          m.height,
+        );
+      }
+
+      // LAYER 2: Analytical curved 3D folded peel-back flap (ONLY when pullProgress > 0.01)
+      if (phaseRef.current === 'PEELING_SPIRAL' && !peelCompletedRef.current) {
+        renderActivePetalFlaps(
+          ctx,
+          petals,
+          texturesRef.current,
+          m.fruitCenterX,
+          m.fruitCenterY,
+          r,
+        );
+      }
+
+      ctx.restore();
+
+      // Attached, auto-snapping, or flying stem (Phase 0 -> Phase 1 handoff)
+      if (stem.mode === 'attached' || stem.mode === 'auto_snap') {
+        const { crownX, crownY } = getStemAnchors(m);
+        const stretchT = clamp(-stem.pullDy / 42, 0, 1);
+        const stemScaleY = 1 + stretchT * 0.14;
+        const stemTilt = clamp(stem.pullDx / 90, -0.32, 0.32) + entranceRot;
+        const crownOffsetX = crownX - m.fruitCenterX;
+        const crownOffsetY = crownY - m.fruitCenterY;
+        const cosE = Math.cos(entranceRot);
+        const sinE = Math.sin(entranceRot);
+        const rotCrownX =
+          m.fruitCenterX + (crownOffsetX * cosE - crownOffsetY * sinE) * totalScaleX;
+        const rotCrownY =
+          m.fruitCenterY + (crownOffsetX * sinE + crownOffsetY * cosE) * totalScaleY;
+        const drawX = rotCrownX + fruitOffsetX + stem.pullDx * 0.18;
+        const drawY = rotCrownY + fruitOffsetY + Math.min(4, stem.pullDy * 0.25);
+
+        drawStemAt(ctx, drawX, drawY, m.fruitDiameter * 0.5, stemTilt, stemScaleY, false);
+      } else if (stem.mode === 'flying') {
+        drawStemAt(
+          ctx,
+          stem.x,
+          stem.y,
+          m.fruitDiameter * 0.5 * stem.scale,
+          stem.rotation,
+          1,
+          false,
+        );
+      }
+
+      // ---------- LAYER 3: Citrus essential oil spray & refractive glass droplets ----------
+      oilPoolRef.current.render(ctx);
+
+      ctx.restore();
+
+      rafId = window.requestAnimationFrame(frame);
     };
 
     rafId = window.requestAnimationFrame(frame);
@@ -1365,7 +1226,6 @@ export const PhaseIdleAndPeel: React.FC<PhaseIdleAndPeelProps> = ({
       if (stem.mode !== 'attached') return;
 
       const { crownX, crownY } = getStemAnchors(m);
-      // Generous >= 96x96 CSS px stem hitbox covering both calyx star and leaf crown
       const hitHalfW = Math.max(54, m.fruitDiameter * 0.24);
       const hitHalfH = Math.max(54, m.fruitDiameter * 0.24);
       const hitCenterX = crownX + m.fruitDiameter * 0.04;
@@ -1388,6 +1248,7 @@ export const PhaseIdleAndPeel: React.FC<PhaseIdleAndPeelProps> = ({
           lastMoveMs: now,
           maxMoveDist: 0,
           smoothedSpeed: 0,
+          smoothedOutwardSpeed: 0,
           dragActivated: false,
         };
         maxBridge.hapticImpact('light');
@@ -1418,23 +1279,19 @@ export const PhaseIdleAndPeel: React.FC<PhaseIdleAndPeelProps> = ({
           lastMoveMs: now,
           maxMoveDist: 0,
           smoothedSpeed: 0,
+          smoothedOutwardSpeed: 0,
           dragActivated: false,
         };
       }
       return;
     }
 
-    // Phase 1: PEELING_SPIRAL
+    // Phase 1: PEELING_SPIRAL — forgiving touch capture anywhere on/around the fruit
     if (phaseRef.current === 'PEELING_SPIRAL' && !peelCompletedRef.current) {
       const r = m.fruitDiameter * 0.5;
-      const activePt = evaluateSpiral(peelTRef.current, m.fruitCenterX, m.fruitCenterY, r);
-      const distToActive = Math.hypot(pt.x - activePt.x, pt.y - activePt.y);
+      const distToFruit = Math.hypot(pt.x - m.fruitCenterX, pt.y - m.fruitCenterY);
 
-      // Magnetic capture within ±92px of active point P(t) OR anywhere along the active peel ribbon
-      if (
-        distToActive <= MAGNETIC_CAPTURE_RADIUS ||
-        activeRibbonRef.current.hitTest(pt.x, pt.y, 26)
-      ) {
+      if (distToFruit <= r * 1.34) {
         e.currentTarget.setPointerCapture(e.pointerId);
         pointerRef.current = {
           id: e.pointerId,
@@ -1447,11 +1304,10 @@ export const PhaseIdleAndPeel: React.FC<PhaseIdleAndPeelProps> = ({
           lastMoveMs: now,
           maxMoveDist: 0,
           smoothedSpeed: 0,
+          smoothedOutwardSpeed: 0,
           dragActivated: false,
         };
         lastForwardProgressMsRef.current = now;
-        maxBridge.hapticImpact('light');
-        spawnRipple(activePt.x, activePt.y, '#2463EB');
       }
     }
   };
@@ -1484,7 +1340,6 @@ export const PhaseIdleAndPeel: React.FC<PhaseIdleAndPeelProps> = ({
       stem.pullDy = Math.min(10, totalDy);
 
       if (totalDy < -12) {
-        // User is actively pulling upward -> reset anti-frustration idle timer
         idleNoStemPullMsRef.current = 0;
       }
 
@@ -1498,119 +1353,82 @@ export const PhaseIdleAndPeel: React.FC<PhaseIdleAndPeelProps> = ({
     if (
       p.mode === 'peel' &&
       phaseRef.current === 'PEELING_SPIRAL' &&
-      !peelCompletedRef.current &&
-      !popOffFinishingRef.current
+      !peelCompletedRef.current
     ) {
-      // Require genuine drag threshold (>= 6px from pointerdown) so tapping anywhere stays at 0%
+      const m = metricsRef.current;
+      const r = m.fruitDiameter * 0.5;
+
+      // Zero-Jump Tap Guard: strictly require >= 6px drag before activating any petal
       if (!p.dragActivated) {
         if (p.maxMoveDist < PEEL_DRAG_THRESHOLD_PX) {
           return;
         }
-        p.dragActivated = true;
-        setIsPeelDragging(true);
-        soundEngine.startPeelLoop();
-      }
-
-      const m = metricsRef.current;
-      const r = m.fruitDiameter * 0.5;
-      const instSpeed = stepDist / dtSec;
-      p.smoothedSpeed = p.smoothedSpeed * 0.65 + instSpeed * 0.35;
-
-      const curT = peelTRef.current;
-      const sample = evaluateSpiral(curT, m.fruitCenterX, m.fruitCenterY, r);
-      const totalSpiralArcLength = getTotalSpiralArcLength(r);
-
-      // Smooth zero-spike progress math:
-      // (a) tangent projection dx * tx + dy * ty
-      const tangentPx = dx * sample.tx + dy * sample.ty;
-
-      // (b) smooth angular sweep dTheta ONLY outside center singularity (r >= 0.38 * fruitRadius)
-      const prevR = Math.hypot(prevX - m.fruitCenterX, prevY - m.fruitCenterY);
-      const curR = Math.hypot(pt.x - m.fruitCenterX, pt.y - m.fruitCenterY);
-      let angularForwardPx = 0;
-      if (prevR >= r * MIN_ANGULAR_RADIUS_RATIO && curR >= r * MIN_ANGULAR_RADIUS_RATIO) {
-        const prevAngle = Math.atan2(prevY - m.fruitCenterY, prevX - m.fruitCenterX);
-        const curAngle = Math.atan2(pt.y - m.fruitCenterY, pt.x - m.fruitCenterX);
-        let dTheta = curAngle - prevAngle;
-        if (dTheta > Math.PI) dTheta -= Math.PI * 2;
-        else if (dTheta < -Math.PI) dTheta += Math.PI * 2;
-        dTheta = clamp(dTheta, -0.35, 0.35);
-        const totalAngle = SPIRAL_TURNS * Math.PI * 2;
-        angularForwardPx = dTheta > 0 ? (dTheta / totalAngle) * totalSpiralArcLength : 0;
-      }
-
-      // (c) gentle magnetic pull-away assist when pulling the peel outward from the tear crease
-      const toPtrX = pt.x - sample.x;
-      const toPtrY = pt.y - sample.y;
-      const toPtrDist = Math.hypot(toPtrX, toPtrY);
-      let pullAwayPx = 0;
-      if (toPtrDist > 8) {
-        const pullDot = (dx * toPtrX + dy * toPtrY) / toPtrDist;
-        if (pullDot > 0) {
-          pullAwayPx = pullDot * 0.62;
-        }
-      }
-
-      // (d) magnetic curve look-ahead assist around tight inner/outer bends
-      let lookAheadPx = 0;
-      if (stepDist > 0.5) {
-        const lookAhead = evaluateSpiral(
-          Math.min(1, curT + 0.015),
+        const dragDx = pt.x - p.downX;
+        const dragDy = pt.y - p.downY;
+        const picked = pickPetalForDrag(
+          petalsRef.current,
+          p.downX,
+          p.downY,
+          dragDx,
+          dragDy,
           m.fruitCenterX,
           m.fruitCenterY,
           r,
         );
-        const distCur = Math.hypot(pt.x - sample.x, pt.y - sample.y);
-        const distAhead = Math.hypot(pt.x - lookAhead.x, pt.y - lookAhead.y);
-        if (distAhead < distCur && distAhead <= MAGNETIC_CAPTURE_RADIUS * 1.35) {
-          lookAheadPx = (distCur - distAhead) * 0.9;
+        if (!picked) return;
+
+        picked.status = 'pulling';
+        activePetalIdRef.current = picked.id;
+        p.dragActivated = true;
+        setIsPeelDragging(true);
+        if (picked.id === 0) {
+          setOnboardingDismissed(true);
         }
+        soundEngine.startPeelLoop();
+        maxBridge.hapticImpact('light');
+        spawnRipple(p.downX, p.downY, '#FF6B00');
       }
 
-      let forwardPx = Math.max(tangentPx, angularForwardPx, pullAwayPx, lookAheadPx);
+      const activeId = activePetalIdRef.current;
+      if (activeId === null) return;
+      const petal = petalsRef.current[activeId];
+      if (!petal || petal.status !== 'pulling') return;
 
-      if (forwardPx > 0.1) {
-        // Final 8% magnetic pop-off acceleration once t >= 0.92
-        if (curT >= POP_OFF_START_T) {
-          const popBoost = 1 + ((curT - POP_OFF_START_T) / (1 - POP_OFF_START_T)) * 2.2;
-          forwardPx *= popBoost;
-        }
+      const instSpeed = stepDist / dtSec;
+      p.smoothedSpeed = p.smoothedSpeed * 0.65 + instSpeed * 0.35;
 
-        // Normalize by smooth totalSpiralArcLength & clamp <= 0.032 per event (zero 23% jumps!)
-        const dtParam = Math.min(MAX_PEEL_DT_PER_EVENT, forwardPx / totalSpiralArcLength);
-        const nextT = Math.min(1, curT + dtParam);
+      const outwardDelta = dx * petal.dirX + dy * petal.dirY;
+      const outwardInstSpeed = outwardDelta / dtSec;
+      p.smoothedOutwardSpeed = p.smoothedOutwardSpeed * 0.55 + outwardInstSpeed * 0.45;
 
-        // Substep mask erasure for smooth continuous simplex-noise ragged edge (strictly > 0.008)
-        if (nextT > MIN_VISIBLE_PEEL_SPAN) {
-          const eraseFrom = Math.max(curT, 0);
-          const substeps = Math.max(1, Math.ceil((nextT - eraseFrom) / 0.006));
-          for (let s = 1; s <= substeps; s++) {
-            const st = eraseFrom + ((nextT - eraseFrom) * s) / substeps;
-            erasePeelStepOnOffscreen(st, m);
-          }
-        }
+      const prevRadial = Math.hypot(prevX - m.fruitCenterX, prevY - m.fruitCenterY);
+      const curRadial = Math.hypot(pt.x - m.fruitCenterX, pt.y - m.fruitCenterY);
+      const radialDelta = curRadial - prevRadial;
 
-        peelTRef.current = nextT;
+      const pullDistanceForSnap = r * PETAL_PULL_DISTANCE_RATIO;
+      const blendedDelta = outwardDelta * 0.72 + Math.max(0, radialDelta) * 0.28;
+      const stepProgress = clamp(blendedDelta / pullDistanceForSnap, -0.045, 0.085);
+      petal.targetProgress = clamp(petal.targetProgress + stepProgress, 0, 1);
+
+      // Gentle lateral bend perpendicular to petal outward axis, clamped strictly to [-0.35, 0.35]
+      const latPx =
+        (pt.x - m.fruitCenterX) * -petal.dirY + (pt.y - m.fruitCenterY) * petal.dirX;
+      petal.targetLateralBend = clamp(latPx / (r * 1.45), -0.35, 0.35);
+
+      if (stepProgress > 0.0005) {
         lastForwardProgressMsRef.current = now;
+        soundEngine.updatePeelLoop(p.smoothedSpeed);
 
-        // Crisp subtle haptic selection tick every 6.5% of peel progress
-        if (nextT - lastHapticTickTRef.current >= HAPTIC_TICK_STEP_T) {
-          lastHapticTickTRef.current = nextT;
-          maxBridge.hapticSelection();
-        }
-
-        const nextSample = evaluateSpiral(nextT, m.fruitCenterX, m.fruitCenterY, r);
-
-        // Layer 4: visual citrus essential oil spray at > 240 px/s
+        // Emit citrus oil mist at the live tear crease during brisk drags
+        const crease = getPetalCreaseCenter(petal, m.fruitCenterX, m.fruitCenterY, r);
         const emitted = oilPoolRef.current.tryEmitSpray(
-          nextSample.x,
-          nextSample.y,
-          nextSample.tx,
-          nextSample.ty,
+          crease.x,
+          crease.y,
+          petal.dirX,
+          petal.dirY,
           p.smoothedSpeed,
           now,
         );
-        // Soft mist audio ONLY when speed > 380 px/s with >= 520ms cooldown (ZERO clicking!)
         if (
           emitted &&
           p.smoothedSpeed > OIL_MIST_AUDIO_SPEED_PX_S &&
@@ -1624,22 +1442,11 @@ export const PhaseIdleAndPeel: React.FC<PhaseIdleAndPeelProps> = ({
             soundEngine.playOilSpray(0.24);
           }
         }
+      }
 
-        // Update audio peel rip loop speed & gain (NEVER cut to 0 on a single slow frame)
-        soundEngine.updatePeelLoop(p.smoothedSpeed);
-
-        // Update HUD percentage only when integer changes
-        const pct = Math.min(100, Math.round(nextT * 100));
-        setPeelPercent((prev) => (prev !== pct ? pct : prev));
-
-        syncSvgOverlay(m);
-
-        // Smooth magnetic pop-off auto-finish once player pulls past 95.5% or reaches 99%
-        if (nextT >= PEEL_COMPLETE_T) {
-          finishPeelComplete(now);
-        } else if (nextT >= POP_OFF_AUTO_SNAP_T) {
-          popOffFinishingRef.current = true;
-        }
+      // Snap-off when dragged past threshold
+      if (petal.pullProgress >= PETAL_SNAP_PROGRESS || petal.targetProgress >= 0.8) {
+        snapPetalOff(petal, dx / dtSec, dy / dtSec, now);
       }
     }
   };
@@ -1651,10 +1458,13 @@ export const PhaseIdleAndPeel: React.FC<PhaseIdleAndPeelProps> = ({
     const mode = p.mode;
     const elapsedMs = performance.now() - p.downMs;
     const maxDist = p.maxMoveDist;
+    const outwardSpeed = p.smoothedOutwardSpeed;
+    const wasActivated = p.dragActivated;
 
     p.id = null;
     p.mode = 'none';
     p.smoothedSpeed = 0;
+    p.smoothedOutwardSpeed = 0;
     p.dragActivated = false;
 
     try {
@@ -1673,7 +1483,6 @@ export const PhaseIdleAndPeel: React.FC<PhaseIdleAndPeelProps> = ({
     if (mode === 'stem' && phaseRef.current === 'IDLE_STEM') {
       const stem = stemRef.current;
       if (stem.mode === 'attached') {
-        // Anti-frustration: quick tap (<220ms, <10px) triggers 260ms auto-snap
         if (elapsedMs < QUICK_TAP_MAX_MS && maxDist < QUICK_TAP_MAX_DIST) {
           stem.mode = 'auto_snap';
           stem.autoSnapElapsed = 0;
@@ -1686,38 +1495,41 @@ export const PhaseIdleAndPeel: React.FC<PhaseIdleAndPeelProps> = ({
       setIsPeelDragging(false);
       soundEngine.stopPeelLoop();
 
-      if (
-        !peelCompletedRef.current &&
-        !popOffFinishingRef.current &&
-        peelTRef.current < PEEL_COMPLETE_T
-      ) {
-        const peeledThisStroke = peelTRef.current - segmentStartTRef.current;
-        // Convert live Verlet chain into a free-falling desk curl if player peeled > 0.035 span
-        if (peeledThisStroke > PEEL_BREAK_MIN_SPAN) {
-          maxBridge.hapticNotification('warning');
-          soundEngine.playPeelBreak();
+      const activeId = activePetalIdRef.current;
+      activePetalIdRef.current = null;
 
-          const m = metricsRef.current;
-          const broken = activeRibbonRef.current.detach(
-            getDeskLayout(m),
-            false,
-            detachSlotCounterRef.current++,
-          );
-          if (broken) {
-            detachedRibbonsRef.current.push(broken);
-          }
-
-          // NEVER reset t — player resumes cleanly from P(t) without any pre-touch rag
-          segmentStartTRef.current = peelTRef.current;
-
-          if (idealSpiralRef.current) {
-            idealSpiralRef.current = false;
-            setIdealSpiral(false);
+      if (wasActivated && activeId !== null && !peelCompletedRef.current) {
+        const petal = petalsRef.current[activeId];
+        if (petal && petal.status === 'pulling') {
+          const qualifiesFlick =
+            petal.pullProgress >= PETAL_FLICK_PROGRESS &&
+            outwardSpeed > PETAL_FLICK_SPEED_PX_S;
+          if (petal.pullProgress >= PETAL_SNAP_PROGRESS || qualifiesFlick) {
+            snapPetalOff(
+              petal,
+              petal.dirX * Math.max(220, outwardSpeed * 0.55),
+              petal.dirY * Math.max(220, outwardSpeed * 0.55),
+              performance.now(),
+            );
+          } else {
+            // Early release: spring smoothly back onto the fruit via critically damped spring
+            if (petal.pullProgress > 0.08) {
+              abortCountRef.current += 1;
+            }
+            petal.status = 'attached';
+            petal.targetProgress = 0;
+            petal.targetLateralBend = 0;
           }
         }
       }
     }
   };
+
+  const showPetal0Onboarding =
+    phase === 'PEELING_SPIRAL' &&
+    detachedCount === 0 &&
+    !isPeelDragging &&
+    !onboardingDismissed;
 
   return (
     <section
@@ -1731,19 +1543,26 @@ export const PhaseIdleAndPeel: React.FC<PhaseIdleAndPeelProps> = ({
         WebkitUserSelect: 'none',
       }}
     >
-      {/* Keyframes for subtle SVG handle pulse, haptic ripples & stem hint */}
       <style>{`
         @keyframes mandaHandlePulse {
-          0%, 100% { transform: scale(1); opacity: 0.95; }
-          50% { transform: scale(1.09); opacity: 1; }
+          0%, 100% { transform: scale(1); opacity: 0.92; }
+          50% { transform: scale(1.12); opacity: 1; }
         }
         @keyframes mandaRippleExpand {
           0% { transform: scale(0.5); opacity: 0.65; }
           100% { transform: scale(2.4); opacity: 0; }
         }
         @keyframes mandaStemArrowBob {
-          0%, 100% { transform: translateY(0px); opacity: 0.55; }
+          0%, 100% { transform: translateY(0px); opacity: 0.58; }
           50% { transform: translateY(-8px); opacity: 1; }
+        }
+        @keyframes mandaDashFlow {
+          0% { stroke-dashoffset: 24; }
+          100% { stroke-dashoffset: 0; }
+        }
+        @keyframes mandaPetalPillFloat {
+          0%, 100% { transform: translateY(0px); }
+          50% { transform: translateY(-5px); }
         }
         @keyframes mandaHudSlideDown {
           0% { transform: translateY(-18px); opacity: 0; }
@@ -1774,7 +1593,7 @@ export const PhaseIdleAndPeel: React.FC<PhaseIdleAndPeelProps> = ({
               animation: 'mandaHudSlideDown 300ms cubic-bezier(0.22, 1, 0.36, 1) both',
             }}
           >
-            {/* Spiral peel SVG icon matching Reference Screen 1 */}
+            {/* Citrus peel wedge icon */}
             <svg
               width="34"
               height="38"
@@ -1828,43 +1647,28 @@ export const PhaseIdleAndPeel: React.FC<PhaseIdleAndPeelProps> = ({
                     color: 'var(--ink-primary)',
                   }}
                 >
-                  СПИРАЛЬ: {peelPercent}%
+                  КОЖУРА: {peelPercent}%
                 </span>
 
-                {idealSpiral ? (
-                  <span
-                    style={{
-                      fontSize: 11,
-                      fontWeight: 700,
-                      letterSpacing: '0.05em',
-                      color: 'var(--max-cobalt)',
-                      backgroundColor: 'rgba(36, 99, 235, 0.1)',
-                      border: '1px solid rgba(36, 99, 235, 0.22)',
-                      borderRadius: 999,
-                      padding: '2px 8px',
-                      whiteSpace: 'nowrap',
-                    }}
-                  >
-                    ИДЕАЛЬНАЯ
-                  </span>
-                ) : (
-                  <span
-                    style={{
-                      fontSize: 11,
-                      fontWeight: 600,
-                      color: 'var(--ink-muted)',
-                      backgroundColor: 'rgba(99, 96, 90, 0.1)',
-                      borderRadius: 999,
-                      padding: '2px 8px',
-                      whiteSpace: 'nowrap',
-                    }}
-                  >
-                    Продолжай — дочистим!
-                  </span>
-                )}
+                <span
+                  className="tabular-nums"
+                  style={{
+                    fontSize: 11,
+                    fontWeight: 700,
+                    letterSpacing: '0.04em',
+                    color: 'var(--max-cobalt)',
+                    backgroundColor: 'rgba(36, 99, 235, 0.1)',
+                    border: '1px solid rgba(36, 99, 235, 0.22)',
+                    borderRadius: 999,
+                    padding: '2px 9px',
+                    whiteSpace: 'nowrap',
+                  }}
+                >
+                  {detachedCount} из {PETAL_COUNT}
+                </span>
               </div>
 
-              {/* Cobalt #2463EB progress bar */}
+              {/* Continuous Cobalt #2463EB progress bar */}
               <div
                 role="progressbar"
                 aria-valuenow={peelPercent}
@@ -1956,11 +1760,19 @@ export const PhaseIdleAndPeel: React.FC<PhaseIdleAndPeelProps> = ({
               overflow: 'visible',
             }}
           >
+            <defs>
+              <filter id="mandaArrowGlow" x="-40%" y="-40%" width="180%" height="180%">
+                <feGaussianBlur stdDeviation="2.5" result="blur" />
+                <feMerge>
+                  <feMergeNode in="blur" />
+                  <feMergeNode in="SourceGraphic" />
+                </feMerge>
+              </filter>
+            </defs>
+
             {/* Phase 0 Immediate Zero-Delay Upward Pull Arrow & ДЁРГАЙ ↑ Cue */}
             {phase === 'IDLE_STEM' && showStemHint && (
-              <g
-                transform={`translate(${svgOverlay.stemHintX}, ${svgOverlay.stemHintY})`}
-              >
+              <g transform={`translate(${svgOverlay.stemHintX}, ${svgOverlay.stemHintY})`}>
                 <g style={{ animation: 'mandaStemArrowBob 1.3s ease-in-out infinite' }}>
                   <rect
                     x="-46"
@@ -1988,44 +1800,110 @@ export const PhaseIdleAndPeel: React.FC<PhaseIdleAndPeelProps> = ({
               </g>
             )}
 
-            {/* Phase 1 Pulsing Cobalt #2463EB Drag Handle Ring at P(t) */}
-            {phase === 'PEELING_SPIRAL' && peelPercent < 100 && (
-              <g transform={`translate(${svgOverlay.handleX}, ${svgOverlay.handleY})`}>
+            {/* Phase 1 Unmistakable Onboarding over Petal #0 (upper-right crown) */}
+            {showPetal0Onboarding && (
+              <g>
+                {/* Animated glowing dashed outward arrow along Petal #0 axis */}
+                <line
+                  x1={svgOverlay.petal0RingX}
+                  y1={svgOverlay.petal0RingY}
+                  x2={svgOverlay.petal0ArrowEndX}
+                  y2={svgOverlay.petal0ArrowEndY}
+                  stroke="#FFFFFF"
+                  strokeWidth="5"
+                  strokeLinecap="round"
+                  strokeDasharray="7 7"
+                  opacity="0.72"
+                  filter="url(#mandaArrowGlow)"
+                  style={{ animation: 'mandaDashFlow 0.85s linear infinite' }}
+                />
+                <line
+                  x1={svgOverlay.petal0RingX}
+                  y1={svgOverlay.petal0RingY}
+                  x2={svgOverlay.petal0ArrowEndX}
+                  y2={svgOverlay.petal0ArrowEndY}
+                  stroke="#2463EB"
+                  strokeWidth="2.8"
+                  strokeLinecap="round"
+                  strokeDasharray="7 7"
+                  style={{ animation: 'mandaDashFlow 0.85s linear infinite' }}
+                />
+
+                {/* Arrowhead at outward tip */}
                 <g
-                  style={{
-                    animation: isPeelDragging
-                      ? 'none'
-                      : 'mandaHandlePulse 1.5s ease-in-out infinite',
-                    transformOrigin: '0px 0px',
-                  }}
+                  transform={`translate(${svgOverlay.petal0ArrowEndX}, ${svgOverlay.petal0ArrowEndY}) rotate(${svgOverlay.petal0AngleDeg})`}
                 >
-                  {/* Soft translucent inner disc */}
-                  <circle
-                    cx="0"
-                    cy="0"
-                    r={isPeelDragging ? 20 : 18}
-                    fill="rgba(255, 255, 255, 0.62)"
-                    stroke="#2463EB"
-                    strokeWidth="2.4"
-                  />
-                  <circle
-                    cx="0"
-                    cy="0"
-                    r={isPeelDragging ? 14 : 12.5}
+                  <path
+                    d="M-8 -6L2 0L-8 6"
                     fill="none"
-                    stroke="rgba(255, 255, 255, 0.9)"
-                    strokeWidth="1.5"
+                    stroke="#FFFFFF"
+                    strokeWidth="4.6"
+                    strokeLinecap="round"
+                    strokeLinejoin="round"
                   />
-                  {/* Directional tangent chevron */}
-                  <g transform={`rotate(${svgOverlay.handleAngleDeg})`}>
-                    <path
-                      d="M-3 -4.5L3 0L-3 4.5"
-                      fill="none"
+                  <path
+                    d="M-8 -6L2 0L-8 6"
+                    fill="none"
+                    stroke="#2463EB"
+                    strokeWidth="2.6"
+                    strokeLinecap="round"
+                    strokeLinejoin="round"
+                  />
+                </g>
+
+                {/* Pulsing grab ring near inner crown start */}
+                <g transform={`translate(${svgOverlay.petal0RingX}, ${svgOverlay.petal0RingY})`}>
+                  <g
+                    style={{
+                      animation: 'mandaHandlePulse 1.4s ease-in-out infinite',
+                      transformOrigin: '0px 0px',
+                    }}
+                  >
+                    <circle
+                      cx="0"
+                      cy="0"
+                      r="20"
+                      fill="rgba(255, 255, 255, 0.56)"
                       stroke="#2463EB"
-                      strokeWidth="2"
-                      strokeLinecap="round"
-                      strokeLinejoin="round"
+                      strokeWidth="2.6"
                     />
+                    <circle
+                      cx="0"
+                      cy="0"
+                      r="12"
+                      fill="rgba(36, 99, 235, 0.16)"
+                      stroke="rgba(255, 255, 255, 0.92)"
+                      strokeWidth="1.6"
+                    />
+                    <circle cx="0" cy="0" r="4" fill="#2463EB" />
+                  </g>
+                </g>
+
+                {/* Floating pill: ТЯНИ КОЖУРУ НАРУЖУ ↗ */}
+                <g transform={`translate(${svgOverlay.petal0PillX}, ${svgOverlay.petal0PillY})`}>
+                  <g style={{ animation: 'mandaPetalPillFloat 1.5s ease-in-out infinite' }}>
+                    <rect
+                      x="-98"
+                      y="-16"
+                      width="196"
+                      height="32"
+                      rx="16"
+                      fill="rgba(250, 246, 238, 0.96)"
+                      stroke="rgba(36, 99, 235, 0.45)"
+                      strokeWidth="1.6"
+                    />
+                    <text
+                      x="0"
+                      y="4.5"
+                      textAnchor="middle"
+                      fill="#2463EB"
+                      fontSize="11.5"
+                      fontWeight="800"
+                      letterSpacing="0.04em"
+                      style={{ fontFamily: 'Onest, system-ui, sans-serif' }}
+                    >
+                      ТЯНИ КОЖУРУ НАРУЖУ ↗
+                    </text>
                   </g>
                 </g>
               </g>
@@ -2052,7 +1930,7 @@ export const PhaseIdleAndPeel: React.FC<PhaseIdleAndPeelProps> = ({
         )}
       </div>
 
-      {/* Bottom Editorial Title & Caption (matching Reference Screen 1) */}
+      {/* Bottom Editorial Title & Caption */}
       <footer
         style={{
           padding: '6px 20px 26px',
@@ -2075,7 +1953,7 @@ export const PhaseIdleAndPeel: React.FC<PhaseIdleAndPeelProps> = ({
             textTransform: 'uppercase',
           }}
         >
-          {phase === 'IDLE_STEM' ? 'ЧИСТИМ МАНДАРИН' : 'ПОТЯНИ И ЧИСТИ'}
+          {phase === 'IDLE_STEM' ? 'ЧИСТИМ МАНДАРИН' : 'СРЫВАЙ КОЖУРУ'}
         </h2>
         <p
           style={{
@@ -2087,7 +1965,9 @@ export const PhaseIdleAndPeel: React.FC<PhaseIdleAndPeelProps> = ({
         >
           {phase === 'IDLE_STEM'
             ? 'Потяни веточку вверх'
-            : 'Снимай кожуру одной лентой'}
+            : detachedCount === 0
+              ? 'Потяни край кожуры от центра наружу'
+              : 'Отлично! Снимай остальные кусочки'}
         </p>
       </footer>
     </section>
